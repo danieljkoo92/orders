@@ -1,0 +1,1095 @@
+"use client";
+
+import { useMemo, useState } from "react";
+import { Icon, type IconName } from "@/components/order-flow/icons";
+import {
+  areas as seedAreas,
+  categories as seedCategories,
+  defaultSettings,
+  location,
+  menuItems as seedMenuItems,
+  orders as seedOrders,
+  staff as seedStaff,
+  tables as seedTables,
+} from "@/lib/sample-data";
+import { compactTime, itemTotal, makeId, money, orderTotals, shortDate } from "@/lib/order-math";
+import type {
+  FulfillmentStation,
+  MenuItem,
+  Order,
+  OrderItem,
+  OrderStatus,
+  PageKey,
+  Settings,
+  Staff,
+  TableRoom,
+  VoiceParseResult,
+} from "@/types/order-flow";
+
+type Toast = { id: string; message: string; tone: "success" | "warning" | "info" };
+type Modal = "voice" | "pin" | "receipt" | "split" | null;
+
+const nav: Array<{ key: PageKey; label: string; icon: IconName }> = [
+  { key: "dashboard", label: "Dashboard", icon: "dashboard" },
+  { key: "orders", label: "Take Orders", icon: "orders" },
+  { key: "kitchen", label: "Kitchen View", icon: "kitchen" },
+  { key: "bar", label: "Bar View", icon: "bar" },
+  { key: "manager", label: "Manager View", icon: "manager" },
+  { key: "menu", label: "Menu Builder", icon: "menu" },
+  { key: "areas", label: "Areas/Tables/Rooms", icon: "areas" },
+  { key: "staff", label: "Staff", icon: "staff" },
+  { key: "history", label: "Order History", icon: "history" },
+  { key: "settings", label: "Settings", icon: "settings" },
+];
+
+const stationLabels: Record<FulfillmentStation, string> = {
+  kitchen: "Kitchen",
+  bar: "Bar",
+  service: "Service",
+};
+
+const statusFlow: OrderStatus[] = ["draft", "sent", "preparing", "ready", "served", "paid"];
+
+function cx(...classes: Array<string | false | null | undefined>) {
+  return classes.filter(Boolean).join(" ");
+}
+
+function createOrderItem(menuItem: MenuItem, note = ""): OrderItem {
+  return {
+    id: makeId("item"),
+    menuItemId: menuItem.id,
+    name: menuItem.name,
+    price: menuItem.price,
+    quantity: 1,
+    station: menuItem.station,
+    modifiers: menuItem.modifierGroups?.[0]?.options.slice(0, 1) ?? [],
+    notes: note,
+    status: "queued",
+  };
+}
+
+function parseVoiceOrder(input: string): VoiceParseResult {
+  const text = input.toLowerCase();
+  const result: VoiceParseResult = {
+    tableName: text.includes("room 5") ? "Room 5" : undefined,
+    items: [],
+    confidence: "typed-demo",
+    warnings: [],
+  };
+
+  const rules = [
+    { aliases: ["lychee soju", "lychee sojus"], id: "item-lychee-soju", name: "Lychee Soju" },
+    { aliases: ["coke", "cokes"], id: "item-coke", name: "Coke" },
+    { aliases: ["fries", "fry"], id: "item-fries", name: "Fries" },
+    { aliases: ["wings"], id: "item-wings", name: "Korean Wings" },
+    { aliases: ["espresso martini"], id: "item-espresso-martini", name: "Espresso Martini" },
+  ];
+
+  for (const rule of rules) {
+    if (rule.aliases.some((alias) => text.includes(alias))) {
+      const quantity =
+        text.includes(`two ${rule.aliases[0]}`) || text.includes(`2 ${rule.aliases[0]}`)
+          ? 2
+          : text.includes(`three ${rule.aliases[0]}`) || text.includes(`3 ${rule.aliases[0]}`)
+            ? 3
+            : 1;
+      result.items.push({
+        menuItemId: rule.id,
+        name: rule.name,
+        quantity,
+        notes: rule.id === "item-fries" && text.includes("no salt") ? "No salt" : undefined,
+      });
+    }
+  }
+
+  if (!result.tableName) result.warnings.push("No exact room or table found. Review assignment before sending.");
+  if (result.items.length === 0) result.warnings.push("No menu items matched. Try naming items from the menu.");
+
+  return result;
+}
+
+export function OrderFlowApp() {
+  const [activePage, setActivePage] = useState<PageKey>("orders");
+  const [orders, setOrders] = useState<Order[]>(seedOrders);
+  const [tables, setTables] = useState<TableRoom[]>(seedTables);
+  const [menuItems, setMenuItems] = useState<MenuItem[]>(seedMenuItems);
+  const [staff, setStaff] = useState<Staff[]>(seedStaff);
+  const [settings, setSettings] = useState<Settings>(defaultSettings);
+  const [selectedTableId, setSelectedTableId] = useState("room-5");
+  const [selectedCategory, setSelectedCategory] = useState("all");
+  const [search, setSearch] = useState("");
+  const [draftOrderId, setDraftOrderId] = useState("order-draft");
+  const [modal, setModal] = useState<Modal>(null);
+  const [pin, setPin] = useState("");
+  const [voidTarget, setVoidTarget] = useState<string | null>(null);
+  const [voiceText, setVoiceText] = useState("Room 5 wants two lychee sojus, one coke, and fries with no salt.");
+  const [voiceResult, setVoiceResult] = useState<VoiceParseResult | null>(null);
+  const [toasts, setToasts] = useState<Toast[]>([]);
+
+  const selectedTable = tables.find((table) => table.id === selectedTableId) ?? tables[0];
+  const draftOrder = orders.find((order) => order.id === draftOrderId) ?? makeDraftOrder(selectedTable);
+
+  const visibleMenuItems = useMemo(() => {
+    return menuItems.filter((item) => {
+      const matchesCategory =
+        selectedCategory === "all" ||
+        (selectedCategory === "favorites" && item.favorite) ||
+        item.categoryId === selectedCategory;
+      const matchesSearch = `${item.name} ${item.description}`.toLowerCase().includes(search.toLowerCase());
+      return matchesCategory && matchesSearch;
+    });
+  }, [menuItems, search, selectedCategory]);
+
+  const liveOrders = orders.filter((order) => order.status !== "paid" && order.status !== "cancelled");
+  const totals = orderTotals(draftOrder);
+
+  function makeDraftOrder(table: TableRoom): Order {
+    const area = seedAreas.find((item) => item.id === table.areaId);
+    return {
+      id: "order-draft",
+      number: "Draft",
+      tableId: table.id,
+      tableName: table.name,
+      areaName: area?.name ?? "Service",
+      guestCount: Math.max(table.seats, 1),
+      serverId: "staff-2",
+      serverName: "Alex Rivera",
+      status: "draft",
+      items: [],
+      discountPercent: 0,
+      tipPercent: settings.defaultTipPercent,
+      serviceChargePercent: settings.serviceChargePercent,
+      taxRate: settings.taxRate,
+      payments: [],
+      createdAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+    };
+  }
+
+  function notify(message: string, tone: Toast["tone"] = "info") {
+    const id = makeId("toast");
+    setToasts((current) => [...current, { id, message, tone }]);
+    window.setTimeout(() => setToasts((current) => current.filter((toast) => toast.id !== id)), 3200);
+  }
+
+  function upsertDraft(next: Order) {
+    setDraftOrderId(next.id);
+    setOrders((current) => {
+      const exists = current.some((order) => order.id === next.id);
+      return exists ? current.map((order) => (order.id === next.id ? next : order)) : [next, ...current];
+    });
+  }
+
+  function selectTable(tableId: string) {
+    const table = tables.find((item) => item.id === tableId);
+    if (!table) return;
+    setSelectedTableId(tableId);
+    const existing = orders.find((order) => order.tableId === tableId && order.status !== "paid" && order.status !== "cancelled");
+    if (existing) {
+      setDraftOrderId(existing.id);
+      notify(`Loaded ${existing.tableName} order`, "info");
+    } else {
+      const next = makeDraftOrder(table);
+      upsertDraft(next);
+      notify(`Started order for ${table.name}`, "success");
+    }
+  }
+
+  function addItem(menuItem: MenuItem, note = "") {
+    const base = orders.find((order) => order.id === draftOrderId) ?? makeDraftOrder(selectedTable);
+    const existing = base.items.find(
+      (item) => item.menuItemId === menuItem.id && item.notes === note && item.status === "queued",
+    );
+    const nextItems = existing
+      ? base.items.map((item) => (item.id === existing.id ? { ...item, quantity: item.quantity + 1 } : item))
+      : [...base.items, createOrderItem(menuItem, note)];
+    upsertDraft({ ...base, items: nextItems, updatedAt: new Date().toISOString() });
+    notify(`${menuItem.name} added`, "success");
+  }
+
+  function updateItem(itemId: string, patch: Partial<OrderItem>) {
+    upsertDraft({
+      ...draftOrder,
+      items: draftOrder.items.map((item) => (item.id === itemId ? { ...item, ...patch } : item)),
+      updatedAt: new Date().toISOString(),
+    });
+  }
+
+  function sendOrder() {
+    if (draftOrder.items.filter((item) => item.status !== "voided").length === 0) {
+      notify("Add at least one item before sending.", "warning");
+      return;
+    }
+    upsertDraft({
+      ...draftOrder,
+      number: draftOrder.number === "Draft" ? String(104 + orders.length) : draftOrder.number,
+      status: "sent",
+      items: draftOrder.items.map((item) => (item.status === "queued" ? { ...item, status: "sent" } : item)),
+      updatedAt: new Date().toISOString(),
+    });
+    setTables((current) => current.map((table) => (table.id === draftOrder.tableId ? { ...table, status: "ordering" } : table)));
+    notify("Order sent to kitchen and bar tickets.", "success");
+  }
+
+  function changeOrderStatus(orderId: string, status: OrderStatus) {
+    setOrders((current) =>
+      current.map((order) => (order.id === orderId ? { ...order, status, updatedAt: new Date().toISOString() } : order)),
+    );
+    notify(`Order marked ${status}.`, "success");
+  }
+
+  function changeTicketItem(itemId: string, status: OrderItem["status"]) {
+    setOrders((current) =>
+      current.map((order) => ({
+        ...order,
+        items: order.items.map((item) => (item.id === itemId ? { ...item, status } : item)),
+        updatedAt: new Date().toISOString(),
+      })),
+    );
+    notify(`Ticket item marked ${status}.`, "success");
+  }
+
+  function approveVoid() {
+    if (pin !== settings.managerPin) {
+      notify("Manager PIN did not match.", "warning");
+      return;
+    }
+    if (voidTarget) {
+      updateItem(voidTarget, { status: "voided", voidReason: "Manager approved void" });
+      notify("Item voided with manager approval.", "success");
+    }
+    setPin("");
+    setVoidTarget(null);
+    setModal(null);
+  }
+
+  function applyVoiceOrder() {
+    if (!voiceResult) return;
+    const matchedTable = tables.find((table) => table.name.toLowerCase() === voiceResult.tableName?.toLowerCase());
+    if (matchedTable) selectTable(matchedTable.id);
+    const tableForOrder = matchedTable ?? selectedTable;
+    let next = orders.find((order) => order.tableId === tableForOrder.id && order.status !== "paid" && order.status !== "cancelled") ?? makeDraftOrder(tableForOrder);
+    for (const parsedItem of voiceResult.items) {
+      const menuItem = menuItems.find((item) => item.id === parsedItem.menuItemId);
+      if (menuItem) {
+        const orderItem = createOrderItem(menuItem, parsedItem.notes);
+        orderItem.quantity = parsedItem.quantity;
+        next = { ...next, items: [...next.items, orderItem], updatedAt: new Date().toISOString() };
+      }
+    }
+    upsertDraft(next);
+    setModal(null);
+    notify("Voice order reviewed and added.", "success");
+  }
+
+  const pageTitle = nav.find((item) => item.key === activePage)?.label ?? "Order Flow";
+
+  return (
+    <div className={cx("min-h-screen", settings.darkMode ? "dark bg-zinc-950" : "bg-slate-100")}>
+      <div className="flex min-h-screen text-slate-950 dark:text-slate-100">
+        <aside className="fixed inset-y-0 left-0 z-30 hidden w-72 flex-col bg-zinc-950 p-4 text-white lg:flex">
+          <Brand />
+          <nav className="mt-6 space-y-1">
+            {nav.map((item) => (
+              <NavButton key={item.key} item={item} active={activePage === item.key} onClick={() => setActivePage(item.key)} />
+            ))}
+          </nav>
+          <div className="mt-auto rounded-2xl border border-white/10 bg-white/5 p-4">
+            <p className="text-xs font-semibold uppercase tracking-[0.18em] text-teal-200">Live floor</p>
+            <p className="mt-2 text-3xl font-semibold">{liveOrders.length}</p>
+            <p className="text-sm text-zinc-400">active orders across {seedAreas.length} service zones</p>
+          </div>
+        </aside>
+
+        <main className="flex min-h-screen w-full flex-col lg:pl-72">
+          <header className="sticky top-0 z-20 border-b border-slate-200/80 bg-white/85 px-4 py-3 backdrop-blur dark:border-white/10 dark:bg-zinc-950/85 sm:px-6">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div>
+                <p className="text-xs font-semibold uppercase tracking-[0.16em] text-teal-600 dark:text-teal-300">
+                  {location.name}
+                </p>
+                <h1 className="text-2xl font-semibold tracking-tight sm:text-3xl">{pageTitle}</h1>
+              </div>
+              <div className="flex items-center gap-2">
+                <button className="btn secondary" onClick={() => setModal("voice")}>
+                  <Icon name="mic" className="size-4" />
+                  Voice order
+                </button>
+                <button className="icon-btn" aria-label="Toggle theme" onClick={() => setSettings((s) => ({ ...s, darkMode: !s.darkMode }))}>
+                  <Icon name={settings.darkMode ? "sun" : "moon"} className="size-5" />
+                </button>
+              </div>
+            </div>
+            <div className="mt-3 flex gap-2 overflow-x-auto pb-1 lg:hidden">
+              {nav.map((item) => (
+                <button
+                  className={cx("mobile-tab", activePage === item.key && "mobile-tab-active")}
+                  key={item.key}
+                  onClick={() => setActivePage(item.key)}
+                >
+                  <Icon name={item.icon} className="size-4" />
+                  {item.label.replace(" View", "")}
+                </button>
+              ))}
+            </div>
+          </header>
+
+          <section className="flex-1 p-4 pb-28 sm:p-6">
+            {activePage === "dashboard" && <Dashboard orders={orders} tables={tables} />}
+            {activePage === "orders" && (
+              <TakeOrders
+                draftOrder={draftOrder}
+                selectedCategory={selectedCategory}
+                selectedTableId={selectedTableId}
+                search={search}
+                settings={settings}
+                tables={tables}
+                menuItems={visibleMenuItems}
+                setSearch={setSearch}
+                setSelectedCategory={setSelectedCategory}
+                selectTable={selectTable}
+                addItem={addItem}
+                updateItem={updateItem}
+                sendOrder={sendOrder}
+                openVoid={(id) => {
+                  setVoidTarget(id);
+                  setModal("pin");
+                }}
+                setDraftOrder={(order) => upsertDraft(order)}
+                openReceipt={() => setModal("receipt")}
+                openSplit={() => setModal("split")}
+              />
+            )}
+            {activePage === "kitchen" && <TicketBoard station="kitchen" orders={liveOrders} changeItem={changeTicketItem} />}
+            {activePage === "bar" && <TicketBoard station="bar" orders={liveOrders} changeItem={changeTicketItem} />}
+            {activePage === "manager" && (
+              <ManagerView orders={orders} changeOrderStatus={changeOrderStatus} openReceipt={() => setModal("receipt")} />
+            )}
+            {activePage === "menu" && <MenuBuilder menuItems={menuItems} setMenuItems={setMenuItems} />}
+            {activePage === "areas" && <AreasView tables={tables} setTables={setTables} />}
+            {activePage === "staff" && <StaffView staff={staff} setStaff={setStaff} />}
+            {activePage === "history" && <HistoryView orders={orders} />}
+            {activePage === "settings" && <SettingsView settings={settings} setSettings={setSettings} />}
+          </section>
+        </main>
+      </div>
+
+      {activePage === "orders" && (
+        <div className="fixed inset-x-3 bottom-3 z-30 rounded-2xl border border-slate-200 bg-white p-3 shadow-2xl dark:border-white/10 dark:bg-zinc-900 lg:hidden">
+          <div className="flex items-center justify-between gap-3">
+            <div>
+              <p className="text-xs font-semibold uppercase tracking-[0.16em] text-slate-500">Current order</p>
+              <p className="font-semibold">{draftOrder.items.length} items · {money(totals.total)}</p>
+            </div>
+            <button className="btn primary" onClick={sendOrder}>
+              <Icon name="send" className="size-4" />
+              Send
+            </button>
+          </div>
+        </div>
+      )}
+
+      <ToastStack toasts={toasts} />
+      {modal === "voice" && (
+        <VoiceModal
+          value={voiceText}
+          result={voiceResult}
+          onChange={setVoiceText}
+          onParse={() => setVoiceResult(parseVoiceOrder(voiceText))}
+          onClose={() => setModal(null)}
+          onApply={applyVoiceOrder}
+        />
+      )}
+      {modal === "pin" && (
+        <ModalShell title="Manager approval" onClose={() => setModal(null)}>
+          <p className="text-sm text-slate-600 dark:text-slate-300">Enter manager PIN to void this item. Demo PIN: 2468.</p>
+          <input className="field mt-4" type="password" value={pin} onChange={(event) => setPin(event.target.value)} placeholder="PIN" />
+          <button className="btn danger mt-4 w-full" onClick={approveVoid}>
+            Void item
+          </button>
+        </ModalShell>
+      )}
+      {modal === "receipt" && (
+        <ReceiptModal order={draftOrder} settings={settings} onClose={() => setModal(null)} />
+      )}
+      {modal === "split" && (
+        <SplitModal order={draftOrder} onClose={() => setModal(null)} />
+      )}
+    </div>
+  );
+}
+
+function Brand() {
+  return (
+    <div className="flex items-center gap-3">
+      <div className="grid size-11 place-items-center rounded-xl bg-teal-400 text-zinc-950">
+        <Icon name="orders" className="size-6" />
+      </div>
+      <div>
+        <p className="text-xl font-semibold tracking-tight">Order Flow</p>
+        <p className="text-xs text-zinc-400">Restaurant command center</p>
+      </div>
+    </div>
+  );
+}
+
+function NavButton({
+  active,
+  item,
+  onClick,
+}: {
+  active: boolean;
+  item: { key: PageKey; label: string; icon: IconName };
+  onClick: () => void;
+}) {
+  return (
+    <button className={cx("nav-button", active && "nav-button-active")} onClick={onClick}>
+      <Icon name={item.icon} className="size-5" />
+      {item.label}
+    </button>
+  );
+}
+
+function Dashboard({ orders, tables }: { orders: Order[]; tables: TableRoom[] }) {
+  const active = orders.filter((order) => order.status !== "paid" && order.status !== "cancelled");
+  const sales = orders.reduce((sum, order) => sum + orderTotals(order).total, 0);
+  return (
+    <div className="space-y-5">
+      <div className="grid gap-4 md:grid-cols-4">
+        <Metric label="Open orders" value={String(active.length)} helper="Across floor, bar, rooms" />
+        <Metric label="Today sales" value={money(sales)} helper="Demo local data" />
+        <Metric label="Needs help" value={String(tables.filter((table) => table.status === "needs-help").length)} helper="Tables and rooms" />
+        <Metric label="Avg ticket" value={money(sales / Math.max(orders.length, 1))} helper="Before backend sync" />
+      </div>
+      <div className="grid gap-5 xl:grid-cols-[1.4fr_0.8fr]">
+        <Panel title="Service pulse">
+          <div className="space-y-3">
+            {active.map((order) => (
+              <div className="row-card" key={order.id}>
+                <div>
+                  <p className="font-semibold">{order.tableName} · #{order.number}</p>
+                  <p className="text-sm text-slate-500 dark:text-slate-400">{order.items.length} items · {order.serverName}</p>
+                </div>
+                <StatusBadge status={order.status} />
+              </div>
+            ))}
+          </div>
+        </Panel>
+        <Panel title="Floor map">
+          <div className="grid grid-cols-2 gap-3">
+            {tables.slice(0, 8).map((table) => (
+              <div className="rounded-xl border border-slate-200 bg-slate-50 p-3 dark:border-white/10 dark:bg-white/5" key={table.id}>
+                <p className="font-semibold">{table.name}</p>
+                <p className="text-sm capitalize text-slate-500 dark:text-slate-400">{table.status.replace("-", " ")}</p>
+              </div>
+            ))}
+          </div>
+        </Panel>
+      </div>
+    </div>
+  );
+}
+
+function TakeOrders(props: {
+  draftOrder: Order;
+  selectedCategory: string;
+  selectedTableId: string;
+  search: string;
+  settings: Settings;
+  tables: TableRoom[];
+  menuItems: MenuItem[];
+  setSearch: (value: string) => void;
+  setSelectedCategory: (value: string) => void;
+  selectTable: (value: string) => void;
+  addItem: (item: MenuItem) => void;
+  updateItem: (id: string, patch: Partial<OrderItem>) => void;
+  sendOrder: () => void;
+  openVoid: (id: string) => void;
+  setDraftOrder: (order: Order) => void;
+  openReceipt: () => void;
+  openSplit: () => void;
+}) {
+  const totals = orderTotals(props.draftOrder);
+  return (
+    <div className="grid gap-5 xl:grid-cols-[minmax(0,1fr)_390px]">
+      <div className="space-y-5">
+        <Panel title="Assign table, room, area">
+          <div className="flex gap-2 overflow-x-auto pb-2">
+            {props.tables.map((table) => (
+              <button
+                className={cx("table-chip", props.selectedTableId === table.id && "table-chip-active")}
+                key={table.id}
+                onClick={() => props.selectTable(table.id)}
+              >
+                <span className="font-semibold">{table.name}</span>
+                <span className="text-xs capitalize opacity-70">{table.status.replace("-", " ")}</span>
+              </button>
+            ))}
+          </div>
+        </Panel>
+
+        <Panel title="Fast menu entry">
+          <div className="mb-4 flex flex-col gap-3 lg:flex-row">
+            <div className="relative flex-1">
+              <Icon name="search" className="pointer-events-none absolute left-3 top-1/2 size-4 -translate-y-1/2 text-slate-400" />
+              <input className="field pl-10" value={props.search} onChange={(event) => props.setSearch(event.target.value)} placeholder="Search menu, modifiers, favorites..." />
+            </div>
+            <div className="flex gap-2 overflow-x-auto">
+              <CategoryButton active={props.selectedCategory === "all"} onClick={() => props.setSelectedCategory("all")} label="All" />
+              <CategoryButton active={props.selectedCategory === "favorites"} onClick={() => props.setSelectedCategory("favorites")} label="Favorites" />
+              {seedCategories.map((category) => (
+                <CategoryButton
+                  key={category.id}
+                  active={props.selectedCategory === category.id}
+                  onClick={() => props.setSelectedCategory(category.id)}
+                  label={category.name}
+                />
+              ))}
+            </div>
+          </div>
+          {props.menuItems.length === 0 ? (
+            <EmptyState title="No menu items found" body="Try a different category or search term." />
+          ) : (
+            <div className="grid gap-3 md:grid-cols-2 2xl:grid-cols-3">
+              {props.menuItems.map((item) => (
+                <button className="menu-card" key={item.id} onClick={() => props.addItem(item)} disabled={item.available === false}>
+                  <div className="flex items-start justify-between gap-3">
+                    <div>
+                      <p className="font-semibold">{item.name}</p>
+                      <p className="mt-1 line-clamp-2 text-sm text-slate-500 dark:text-slate-400">{item.description}</p>
+                    </div>
+                    <span className="text-sm font-semibold">{money(item.price)}</span>
+                  </div>
+                  <div className="mt-4 flex items-center justify-between">
+                    <span className={cx("station-pill", `station-${item.station}`)}>{stationLabels[item.station]}</span>
+                    {item.favorite && <span className="text-xs font-semibold text-amber-600">Favorite</span>}
+                  </div>
+                </button>
+              ))}
+            </div>
+          )}
+        </Panel>
+      </div>
+
+      <aside className="hidden xl:block">
+        <div className="sticky top-28">
+          <OrderPanel
+            order={props.draftOrder}
+            totals={totals}
+            updateItem={props.updateItem}
+            sendOrder={props.sendOrder}
+            openVoid={props.openVoid}
+            setDraftOrder={props.setDraftOrder}
+            openReceipt={props.openReceipt}
+            openSplit={props.openSplit}
+          />
+        </div>
+      </aside>
+      <div className="xl:hidden">
+        <OrderPanel
+          order={props.draftOrder}
+          totals={totals}
+          updateItem={props.updateItem}
+          sendOrder={props.sendOrder}
+          openVoid={props.openVoid}
+          setDraftOrder={props.setDraftOrder}
+          openReceipt={props.openReceipt}
+          openSplit={props.openSplit}
+        />
+      </div>
+    </div>
+  );
+}
+
+function OrderPanel({
+  order,
+  totals,
+  updateItem,
+  sendOrder,
+  openVoid,
+  setDraftOrder,
+  openReceipt,
+  openSplit,
+}: {
+  order: Order;
+  totals: ReturnType<typeof orderTotals>;
+  updateItem: (id: string, patch: Partial<OrderItem>) => void;
+  sendOrder: () => void;
+  openVoid: (id: string) => void;
+  setDraftOrder: (order: Order) => void;
+  openReceipt: () => void;
+  openSplit: () => void;
+}) {
+  return (
+    <Panel title={`${order.tableName} order`}>
+      <div className="mb-3 flex items-center justify-between">
+        <StatusBadge status={order.status} />
+        <span className="text-sm text-slate-500 dark:text-slate-400">#{order.number}</span>
+      </div>
+      <div className="max-h-[42vh] space-y-3 overflow-auto pr-1">
+        {order.items.length === 0 ? (
+          <EmptyState title="Cart is empty" body="Tap menu items to build this order." />
+        ) : (
+          order.items.map((item) => (
+            <div className={cx("rounded-xl border p-3", item.status === "voided" ? "border-red-200 bg-red-50 text-red-900 dark:border-red-400/30 dark:bg-red-950/30 dark:text-red-100" : "border-slate-200 bg-white dark:border-white/10 dark:bg-white/5")} key={item.id}>
+              <div className="flex items-start justify-between gap-3">
+                <div>
+                  <p className="font-semibold">{item.name}</p>
+                  <p className="text-xs text-slate-500 dark:text-slate-400">{stationLabels[item.station]} · {item.status}</p>
+                </div>
+                <p className="font-semibold">{money(itemTotal(item))}</p>
+              </div>
+              <div className="mt-3 flex items-center gap-2">
+                <button className="icon-btn small" onClick={() => updateItem(item.id, { quantity: Math.max(1, item.quantity - 1) })}>
+                  <Icon name="minus" className="size-4" />
+                </button>
+                <span className="w-8 text-center font-semibold">{item.quantity}</span>
+                <button className="icon-btn small" onClick={() => updateItem(item.id, { quantity: item.quantity + 1 })}>
+                  <Icon name="plus" className="size-4" />
+                </button>
+                <button className="ml-auto icon-btn small" onClick={() => openVoid(item.id)}>
+                  <Icon name="trash" className="size-4" />
+                </button>
+              </div>
+              <input
+                className="field mt-3 text-sm"
+                value={item.notes ?? ""}
+                onChange={(event) => updateItem(item.id, { notes: event.target.value })}
+                placeholder="Item notes, modifiers, allergies..."
+              />
+            </div>
+          ))
+        )}
+      </div>
+      <div className="mt-4 space-y-2 border-t border-slate-200 pt-4 text-sm dark:border-white/10">
+        <TotalRow label="Subtotal" value={money(totals.subtotal)} />
+        <EditablePercent label="Discount" value={order.discountPercent} onChange={(discountPercent) => setDraftOrder({ ...order, discountPercent })} />
+        <EditablePercent label="Tax" value={order.taxRate} onChange={(taxRate) => setDraftOrder({ ...order, taxRate })} />
+        <EditablePercent label="Service" value={order.serviceChargePercent} onChange={(serviceChargePercent) => setDraftOrder({ ...order, serviceChargePercent })} />
+        <EditablePercent label="Tip" value={order.tipPercent} onChange={(tipPercent) => setDraftOrder({ ...order, tipPercent })} />
+        <TotalRow label="Total" value={money(totals.total)} strong />
+      </div>
+      <div className="mt-4 grid grid-cols-2 gap-2">
+        <button className="btn primary col-span-2" onClick={sendOrder}>
+          <Icon name="send" className="size-4" />
+          Send tickets
+        </button>
+        <button className="btn secondary" onClick={openSplit}>
+          <Icon name="split" className="size-4" />
+          Split
+        </button>
+        <button className="btn secondary" onClick={openReceipt}>
+          <Icon name="receipt" className="size-4" />
+          Receipt
+        </button>
+      </div>
+    </Panel>
+  );
+}
+
+function TicketBoard({
+  station,
+  orders,
+  changeItem,
+}: {
+  station: FulfillmentStation;
+  orders: Order[];
+  changeItem: (itemId: string, status: OrderItem["status"]) => void;
+}) {
+  const tickets = orders
+    .map((order) => ({ ...order, items: order.items.filter((item) => item.station === station && item.status !== "voided") }))
+    .filter((order) => order.items.length > 0);
+  return (
+    <div className="grid gap-4 xl:grid-cols-3">
+      {tickets.length === 0 ? (
+        <EmptyState title={`No ${stationLabels[station].toLowerCase()} tickets`} body="New sent orders will appear here." />
+      ) : (
+        tickets.map((order) => (
+          <Panel title={`${order.tableName} · #${order.number}`} key={order.id}>
+            <p className="mb-3 text-sm text-slate-500 dark:text-slate-400">Sent {compactTime(order.updatedAt)} · {order.serverName}</p>
+            <div className="space-y-3">
+              {order.items.map((item) => (
+                <div className="rounded-xl border border-slate-200 bg-slate-50 p-3 dark:border-white/10 dark:bg-white/5" key={item.id}>
+                  <div className="flex justify-between gap-3">
+                    <p className="font-semibold">{item.quantity}x {item.name}</p>
+                    <span className="text-xs uppercase text-slate-500">{item.status}</span>
+                  </div>
+                  {item.notes && <p className="mt-1 text-sm text-amber-700 dark:text-amber-300">{item.notes}</p>}
+                  <div className="mt-3 flex gap-2">
+                    {(["preparing", "ready", "served"] as OrderItem["status"][]).map((status) => (
+                      <button className="btn compact secondary" key={status} onClick={() => changeItem(item.id, status)}>
+                        {status}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              ))}
+            </div>
+          </Panel>
+        ))
+      )}
+    </div>
+  );
+}
+
+function ManagerView({
+  orders,
+  changeOrderStatus,
+  openReceipt,
+}: {
+  orders: Order[];
+  changeOrderStatus: (orderId: string, status: OrderStatus) => void;
+  openReceipt: () => void;
+}) {
+  return (
+    <div className="space-y-4">
+      {orders.map((order) => (
+        <Panel title={`${order.tableName} · #${order.number}`} key={order.id}>
+          <div className="grid gap-4 lg:grid-cols-[1fr_auto] lg:items-center">
+            <div>
+              <p className="text-sm text-slate-500 dark:text-slate-400">{order.areaName} · {order.serverName} · {shortDate(order.createdAt)}</p>
+              <p className="mt-2 text-xl font-semibold">{money(orderTotals(order).total)}</p>
+            </div>
+            <div className="flex flex-wrap gap-2">
+              {statusFlow.map((status) => (
+                <button className="btn compact secondary" key={status} onClick={() => changeOrderStatus(order.id, status)}>
+                  {status}
+                </button>
+              ))}
+              <button className="btn compact primary" onClick={openReceipt}>Receipt</button>
+            </div>
+          </div>
+        </Panel>
+      ))}
+    </div>
+  );
+}
+
+function MenuBuilder({ menuItems, setMenuItems }: { menuItems: MenuItem[]; setMenuItems: (items: MenuItem[]) => void }) {
+  return (
+    <Panel title="Menu categories, items, modifiers">
+      <div className="grid gap-3 lg:grid-cols-2">
+        {menuItems.map((item) => (
+          <div className="row-card" key={item.id}>
+            <div>
+              <p className="font-semibold">{item.name}</p>
+              <p className="text-sm text-slate-500 dark:text-slate-400">
+                {money(item.price)} · {stationLabels[item.station]} · {item.modifierGroups?.map((group) => group.name).join(", ") || "No modifiers"}
+              </p>
+            </div>
+            <button
+              className={cx("btn compact", item.available === false ? "danger" : "secondary")}
+              onClick={() => setMenuItems(menuItems.map((menuItem) => (menuItem.id === item.id ? { ...menuItem, available: item.available === false } : menuItem)))}
+            >
+              {item.available === false ? "Enable" : "Disable"}
+            </button>
+          </div>
+        ))}
+      </div>
+    </Panel>
+  );
+}
+
+function AreasView({ tables, setTables }: { tables: TableRoom[]; setTables: (tables: TableRoom[]) => void }) {
+  return (
+    <Panel title="Areas, tables, rooms">
+      <div className="grid gap-3 md:grid-cols-2 xl:grid-cols-3">
+        {tables.map((table) => (
+          <div className="rounded-xl border border-slate-200 bg-white p-4 dark:border-white/10 dark:bg-white/5" key={table.id}>
+            <p className="font-semibold">{table.name}</p>
+            <p className="text-sm text-slate-500 dark:text-slate-400">{table.seats || "Window"} seats</p>
+            <select
+              className="field mt-3"
+              value={table.status}
+              onChange={(event) =>
+                setTables(tables.map((item) => (item.id === table.id ? { ...item, status: event.target.value as TableRoom["status"] } : item)))
+              }
+            >
+              {["open", "seated", "ordering", "served", "needs-help", "cleaning"].map((status) => (
+                <option key={status} value={status}>{status}</option>
+              ))}
+            </select>
+          </div>
+        ))}
+      </div>
+    </Panel>
+  );
+}
+
+function StaffView({ staff, setStaff }: { staff: Staff[]; setStaff: (staff: Staff[]) => void }) {
+  return (
+    <Panel title="Staff and roles">
+      <div className="grid gap-3 lg:grid-cols-2">
+        {staff.map((person) => (
+          <div className="row-card" key={person.id}>
+            <div>
+              <p className="font-semibold">{person.name}</p>
+              <p className="text-sm text-slate-500 dark:text-slate-400">{person.role} · {person.station}</p>
+            </div>
+            <select
+              className="field max-w-36"
+              value={person.status}
+              onChange={(event) =>
+                setStaff(staff.map((item) => (item.id === person.id ? { ...item, status: event.target.value as Staff["status"] } : item)))
+              }
+            >
+              {["Clocked in", "Break", "Off"].map((status) => (
+                <option key={status} value={status}>{status}</option>
+              ))}
+            </select>
+          </div>
+        ))}
+      </div>
+    </Panel>
+  );
+}
+
+function HistoryView({ orders }: { orders: Order[] }) {
+  return (
+    <Panel title="Order history">
+      <div className="overflow-x-auto">
+        <table className="min-w-full text-left text-sm">
+          <thead className="text-xs uppercase tracking-[0.14em] text-slate-500">
+            <tr>
+              <th className="py-3">Order</th>
+              <th>Area</th>
+              <th>Status</th>
+              <th>Items</th>
+              <th>Total</th>
+              <th>Updated</th>
+            </tr>
+          </thead>
+          <tbody>
+            {orders.map((order) => (
+              <tr className="border-t border-slate-200 dark:border-white/10" key={order.id}>
+                <td className="py-3 font-semibold">{order.tableName} #{order.number}</td>
+                <td>{order.areaName}</td>
+                <td><StatusBadge status={order.status} /></td>
+                <td>{order.items.length}</td>
+                <td>{money(orderTotals(order).total)}</td>
+                <td>{shortDate(order.updatedAt)}</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+    </Panel>
+  );
+}
+
+function SettingsView({ settings, setSettings }: { settings: Settings; setSettings: (settings: Settings) => void }) {
+  return (
+    <div className="grid gap-5 xl:grid-cols-2">
+      <Panel title="Charges and tax">
+        <SettingNumber label="Tax rate" value={settings.taxRate} onChange={(taxRate) => setSettings({ ...settings, taxRate })} />
+        <SettingNumber label="Service charge" value={settings.serviceChargePercent} onChange={(serviceChargePercent) => setSettings({ ...settings, serviceChargePercent })} />
+        <SettingNumber label="Default tip" value={settings.defaultTipPercent} onChange={(defaultTipPercent) => setSettings({ ...settings, defaultTipPercent })} />
+      </Panel>
+      <Panel title="Operations">
+        <label className="flex items-center justify-between gap-3 rounded-xl border border-slate-200 p-3 dark:border-white/10">
+          <span>
+            <span className="block font-semibold">Auto-send bar items</span>
+            <span className="text-sm text-slate-500 dark:text-slate-400">Routes drinks to Bar View after send.</span>
+          </span>
+          <input type="checkbox" checked={settings.autoSendBarItems} onChange={(event) => setSettings({ ...settings, autoSendBarItems: event.target.checked })} />
+        </label>
+        <label className="mt-3 block">
+          <span className="text-sm font-semibold">Receipt footer</span>
+          <textarea className="field mt-2 min-h-24" value={settings.receiptFooter} onChange={(event) => setSettings({ ...settings, receiptFooter: event.target.value })} />
+        </label>
+      </Panel>
+    </div>
+  );
+}
+
+function VoiceModal({
+  value,
+  result,
+  onChange,
+  onParse,
+  onClose,
+  onApply,
+}: {
+  value: string;
+  result: VoiceParseResult | null;
+  onChange: (value: string) => void;
+  onParse: () => void;
+  onClose: () => void;
+  onApply: () => void;
+}) {
+  return (
+    <ModalShell title="Voice order confirmation" onClose={onClose}>
+      <p className="text-sm text-slate-600 dark:text-slate-300">
+        This v1 uses placeholder parsing so it works without API keys. In production, connect speech-to-text and AI item matching here.
+      </p>
+      <textarea className="field mt-4 min-h-28" value={value} onChange={(event) => onChange(event.target.value)} />
+      <div className="mt-3 flex gap-2">
+        <button className="btn secondary" onClick={onParse}>Parse speech</button>
+        <button className="btn primary" disabled={!result || result.items.length === 0} onClick={onApply}>Add confirmed items</button>
+      </div>
+      {result && (
+        <div className="mt-4 rounded-xl border border-slate-200 bg-slate-50 p-4 dark:border-white/10 dark:bg-white/5">
+          <p className="font-semibold">Assignment: {result.tableName ?? "Needs review"}</p>
+          <div className="mt-3 space-y-2">
+            {result.items.map((item) => (
+              <div className="flex justify-between" key={`${item.name}-${item.quantity}`}>
+                <span>{item.quantity}x {item.name}</span>
+                <span className="text-slate-500">{item.notes ?? "No notes"}</span>
+              </div>
+            ))}
+          </div>
+          {result.warnings.map((warning) => (
+            <p className="mt-2 text-sm text-amber-700 dark:text-amber-300" key={warning}>{warning}</p>
+          ))}
+        </div>
+      )}
+    </ModalShell>
+  );
+}
+
+function ReceiptModal({ order, settings, onClose }: { order: Order; settings: Settings; onClose: () => void }) {
+  const totals = orderTotals(order);
+  return (
+    <ModalShell title="Receipt preview" onClose={onClose}>
+      <div className="receipt rounded-xl bg-white p-5 font-mono text-sm text-slate-950">
+        <h2 className="text-center text-lg font-bold">Order Flow</h2>
+        <p className="text-center">{order.tableName} · #{order.number}</p>
+        <div className="my-4 border-t border-dashed border-slate-400" />
+        {order.items.filter((item) => item.status !== "voided").map((item) => (
+          <div className="mb-2 flex justify-between" key={item.id}>
+            <span>{item.quantity}x {item.name}</span>
+            <span>{money(itemTotal(item))}</span>
+          </div>
+        ))}
+        <div className="my-4 border-t border-dashed border-slate-400" />
+        <TotalRow label="Tax" value={money(totals.tax)} />
+        <TotalRow label="Service" value={money(totals.serviceCharge)} />
+        <TotalRow label="Tip" value={money(totals.tip)} />
+        <TotalRow label="Total" value={money(totals.total)} strong />
+        <p className="mt-5 text-center">{settings.receiptFooter}</p>
+      </div>
+      <button className="btn primary mt-4 w-full print:hidden" onClick={() => window.print()}>
+        <Icon name="print" className="size-4" />
+        Print receipt
+      </button>
+    </ModalShell>
+  );
+}
+
+function SplitModal({ order, onClose }: { order: Order; onClose: () => void }) {
+  const totals = orderTotals(order);
+  return (
+    <ModalShell title="Split order" onClose={onClose}>
+      <div className="grid gap-3 sm:grid-cols-3">
+        {[2, 3, 4].map((count) => (
+          <div className="rounded-xl border border-slate-200 p-4 dark:border-white/10" key={count}>
+            <p className="text-sm text-slate-500">Split {count} ways</p>
+            <p className="mt-2 text-2xl font-semibold">{money(totals.total / count)}</p>
+          </div>
+        ))}
+      </div>
+      <p className="mt-4 text-sm text-slate-600 dark:text-slate-300">Payment capture is a planned backend integration. This preview calculates split totals only.</p>
+    </ModalShell>
+  );
+}
+
+function ModalShell({ children, onClose, title }: { children: React.ReactNode; onClose: () => void; title: string }) {
+  return (
+    <div className="fixed inset-0 z-50 grid place-items-center bg-slate-950/60 p-4 backdrop-blur-sm">
+      <div className="w-full max-w-xl rounded-2xl border border-slate-200 bg-white p-5 shadow-2xl dark:border-white/10 dark:bg-zinc-900">
+        <div className="mb-4 flex items-center justify-between gap-3">
+          <h2 className="text-xl font-semibold">{title}</h2>
+          <button className="icon-btn" onClick={onClose}>×</button>
+        </div>
+        {children}
+      </div>
+    </div>
+  );
+}
+
+function Panel({ children, title }: { children: React.ReactNode; title: string }) {
+  return (
+    <section className="rounded-2xl border border-slate-200 bg-white p-4 shadow-sm dark:border-white/10 dark:bg-zinc-900 sm:p-5">
+      <h2 className="mb-4 text-lg font-semibold tracking-tight">{title}</h2>
+      {children}
+    </section>
+  );
+}
+
+function Metric({ helper, label, value }: { helper: string; label: string; value: string }) {
+  return (
+    <div className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm dark:border-white/10 dark:bg-zinc-900">
+      <p className="text-sm font-semibold text-slate-500 dark:text-slate-400">{label}</p>
+      <p className="mt-2 text-3xl font-semibold tracking-tight">{value}</p>
+      <p className="mt-1 text-sm text-slate-500 dark:text-slate-400">{helper}</p>
+    </div>
+  );
+}
+
+function CategoryButton({ active, label, onClick }: { active: boolean; label: string; onClick: () => void }) {
+  return (
+    <button className={cx("category-btn", active && "category-btn-active")} onClick={onClick}>
+      {label}
+    </button>
+  );
+}
+
+function StatusBadge({ status }: { status: OrderStatus }) {
+  return <span className={cx("status-badge", `status-${status}`)}>{status}</span>;
+}
+
+function EmptyState({ body, title }: { body: string; title: string }) {
+  return (
+    <div className="rounded-xl border border-dashed border-slate-300 p-6 text-center dark:border-white/20">
+      <Icon name="alert" className="mx-auto size-8 text-slate-400" />
+      <p className="mt-3 font-semibold">{title}</p>
+      <p className="mt-1 text-sm text-slate-500 dark:text-slate-400">{body}</p>
+    </div>
+  );
+}
+
+function TotalRow({ label, strong, value }: { label: string; strong?: boolean; value: string }) {
+  return (
+    <div className={cx("flex items-center justify-between gap-3", strong && "text-lg font-semibold")}>
+      <span>{label}</span>
+      <span>{value}</span>
+    </div>
+  );
+}
+
+function EditablePercent({ label, onChange, value }: { label: string; onChange: (value: number) => void; value: number }) {
+  return (
+    <label className="flex items-center justify-between gap-3">
+      <span>{label}</span>
+      <input
+        className="field max-w-24 py-1 text-right"
+        min={0}
+        step={0.25}
+        type="number"
+        value={value}
+        onChange={(event) => onChange(Number(event.target.value))}
+      />
+    </label>
+  );
+}
+
+function SettingNumber({ label, onChange, value }: { label: string; onChange: (value: number) => void; value: number }) {
+  return (
+    <label className="mb-3 block">
+      <span className="text-sm font-semibold">{label}</span>
+      <input className="field mt-2" min={0} step={0.25} type="number" value={value} onChange={(event) => onChange(Number(event.target.value))} />
+    </label>
+  );
+}
+
+function ToastStack({ toasts }: { toasts: Toast[] }) {
+  return (
+    <div className="fixed right-4 top-4 z-[60] space-y-2">
+      {toasts.map((toast) => (
+        <div className={cx("rounded-xl px-4 py-3 text-sm font-semibold shadow-xl", toast.tone === "success" && "bg-emerald-500 text-white", toast.tone === "warning" && "bg-amber-400 text-slate-950", toast.tone === "info" && "bg-zinc-950 text-white")} key={toast.id}>
+          {toast.message}
+        </div>
+      ))}
+    </div>
+  );
+}
