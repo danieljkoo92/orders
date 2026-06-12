@@ -20,7 +20,7 @@ The first working version is intentionally local-state only. It does not require
 - Kitchen View
 - Bar View
 - Manager View
-- Menu Builder
+- Menu Editor
 - Areas/Tables/Rooms
 - Staff
 - Order History
@@ -90,6 +90,31 @@ vercel --prod
 ```
 
 No environment variables are required for the current version.
+
+
+## Vercel Deployment Settings
+
+This project is a Next.js app, so use Vercel's normal Next.js settings:
+
+- Framework Preset: `Next.js`
+- Install Command: `npm install`
+- Build Command: `npm run build`
+- Output Directory: leave blank/default for Next.js. Do not set this to `dist`; `dist` is for Vite apps.
+- Root Directory: repository root, the same folder that contains `package.json`
+- Environment Variables: none required for the current local-state preview version
+- Node.js Version: 20.x or newer. The project declares `>=20.9.0` because Next.js requires it.
+
+A `vercel.json` file is included only to make the framework, install command, and build command explicit for preview deployments. It intentionally does not set an output directory because Vercel handles Next.js output automatically.
+
+### If the Preview Link Shows a Login or Protection Page
+
+In Vercel, open the project, then go to:
+
+```text
+Settings → Deployment Protection
+```
+
+To make preview links public, turn off Vercel Authentication / Deployment Protection for Preview deployments. If you want it protected but shareable, set a shared password there and send that password with the preview link.
 
 ## Push To GitHub
 

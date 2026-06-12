@@ -15,6 +15,7 @@ import {
 import { compactTime, itemTotal, makeId, money, orderTotals, shortDate } from "@/lib/order-math";
 import type {
   FulfillmentStation,
+  MenuCategory,
   MenuItem,
   Order,
   OrderItem,
@@ -35,7 +36,7 @@ const nav: Array<{ key: PageKey; label: string; icon: IconName }> = [
   { key: "kitchen", label: "Kitchen View", icon: "kitchen" },
   { key: "bar", label: "Bar View", icon: "bar" },
   { key: "manager", label: "Manager View", icon: "manager" },
-  { key: "menu", label: "Menu Builder", icon: "menu" },
+  { key: "menu", label: "Menu Editor", icon: "menu" },
   { key: "areas", label: "Areas/Tables/Rooms", icon: "areas" },
   { key: "staff", label: "Staff", icon: "staff" },
   { key: "history", label: "Order History", icon: "history" },
@@ -112,6 +113,7 @@ export function OrderFlowApp() {
   const [activePage, setActivePage] = useState<PageKey>("orders");
   const [orders, setOrders] = useState<Order[]>(seedOrders);
   const [tables, setTables] = useState<TableRoom[]>(seedTables);
+  const [categories, setCategories] = useState<MenuCategory[]>(seedCategories);
   const [menuItems, setMenuItems] = useState<MenuItem[]>(seedMenuItems);
   const [staff, setStaff] = useState<Staff[]>(seedStaff);
   const [settings, setSettings] = useState<Settings>(defaultSettings);
@@ -344,6 +346,7 @@ export function OrderFlowApp() {
                 search={search}
                 settings={settings}
                 tables={tables}
+                categories={categories}
                 menuItems={visibleMenuItems}
                 setSearch={setSearch}
                 setSelectedCategory={setSelectedCategory}
@@ -365,7 +368,14 @@ export function OrderFlowApp() {
             {activePage === "manager" && (
               <ManagerView orders={orders} changeOrderStatus={changeOrderStatus} openReceipt={() => setModal("receipt")} />
             )}
-            {activePage === "menu" && <MenuBuilder menuItems={menuItems} setMenuItems={setMenuItems} />}
+            {activePage === "menu" && (
+              <MenuEditor
+                categories={categories}
+                menuItems={menuItems}
+                setCategories={setCategories}
+                setMenuItems={setMenuItems}
+              />
+            )}
             {activePage === "areas" && <AreasView tables={tables} setTables={setTables} />}
             {activePage === "staff" && <StaffView staff={staff} setStaff={setStaff} />}
             {activePage === "history" && <HistoryView orders={orders} />}
@@ -497,6 +507,7 @@ function TakeOrders(props: {
   search: string;
   settings: Settings;
   tables: TableRoom[];
+  categories: MenuCategory[];
   menuItems: MenuItem[];
   setSearch: (value: string) => void;
   setSelectedCategory: (value: string) => void;
@@ -537,7 +548,7 @@ function TakeOrders(props: {
             <div className="flex gap-2 overflow-x-auto">
               <CategoryButton active={props.selectedCategory === "all"} onClick={() => props.setSelectedCategory("all")} label="All" />
               <CategoryButton active={props.selectedCategory === "favorites"} onClick={() => props.setSelectedCategory("favorites")} label="Favorites" />
-              {seedCategories.map((category) => (
+              {props.categories.map((category) => (
                 <CategoryButton
                   key={category.id}
                   active={props.selectedCategory === category.id}
@@ -765,28 +776,401 @@ function ManagerView({
   );
 }
 
-function MenuBuilder({ menuItems, setMenuItems }: { menuItems: MenuItem[]; setMenuItems: (items: MenuItem[]) => void }) {
+type MenuEditorTab = "manual" | "scan" | "translate";
+
+type DraftMenuItem = {
+  id?: string;
+  categoryId: string;
+  name: string;
+  description: string;
+  price: string;
+  station: FulfillmentStation;
+  variantsText: string;
+  addOnsText: string;
+  ingredientsText: string;
+  notes: string;
+};
+
+type ImportedMenuPhoto = {
+  name: string;
+  dataUrl: string;
+};
+
+const blankDraftMenuItem = (categoryId: string): DraftMenuItem => ({
+  categoryId,
+  name: "",
+  description: "",
+  price: "",
+  station: "kitchen",
+  variantsText: "",
+  addOnsText: "",
+  ingredientsText: "",
+  notes: "",
+});
+
+function parseMoneyValue(value: string) {
+  const parsed = Number(value.replace(/[^0-9.]/g, ""));
+  return Number.isFinite(parsed) ? parsed : 0;
+}
+
+function parseOptionLines(value: string) {
+  return value
+    .split("\n")
+    .map((line) => line.trim())
+    .filter(Boolean)
+    .map((line) => {
+      const priceMatch = line.match(/\$?([0-9]+(?:\.[0-9]{1,2})?)\s*$/);
+      const price = priceMatch ? Number(priceMatch[1]) : 0;
+      const name = priceMatch ? line.slice(0, priceMatch.index).replace(/[-–—:,]+$/, "").trim() : line;
+      return { id: makeId("mod"), name: name || line, price };
+    });
+}
+
+function draftToMenuItem(draft: DraftMenuItem): MenuItem {
+  const ingredients = draft.ingredientsText
+    .split(/[\n,]/)
+    .map((item) => item.trim())
+    .filter(Boolean);
+  const details = [draft.description.trim(), ingredients.length ? `Ingredients: ${ingredients.join(", ")}` : "", draft.notes.trim()]
+    .filter(Boolean)
+    .join(" · ");
+  const variants = parseOptionLines(draft.variantsText);
+  const addOns = parseOptionLines(draft.addOnsText);
+
+  return {
+    id: draft.id ?? makeId("item"),
+    categoryId: draft.categoryId,
+    name: draft.name.trim(),
+    description: details,
+    price: parseMoneyValue(draft.price),
+    station: draft.station,
+    available: true,
+    modifierGroups: [
+      variants.length ? { id: makeId("group"), name: "Variants / sub-options", options: variants } : null,
+      addOns.length ? { id: makeId("group"), name: "Add-ons & modifications", multi: true, options: addOns } : null,
+    ].filter(Boolean) as MenuItem["modifierGroups"],
+  };
+}
+
+function menuItemToDraft(item: MenuItem): DraftMenuItem {
+  const variants = item.modifierGroups?.find((group) => group.name.toLowerCase().includes("variant"));
+  const addOns = item.modifierGroups?.find((group) => group.name.toLowerCase().includes("add"));
+
+  return {
+    id: item.id,
+    categoryId: item.categoryId,
+    name: item.name,
+    description: item.description.replace(/ · Ingredients:.*$/, ""),
+    price: String(item.price),
+    station: item.station,
+    variantsText: variants?.options.map((option) => `${option.name} ${money(option.price)}`).join("\n") ?? "",
+    addOnsText: addOns?.options.map((option) => `${option.name} ${money(option.price)}`).join("\n") ?? "",
+    ingredientsText: item.description.match(/Ingredients: ([^·]+)/)?.[1] ?? "",
+    notes: "",
+  };
+}
+
+function parseMenuTextToDrafts(input: string, categoryId: string, station: FulfillmentStation): DraftMenuItem[] {
+  return input
+    .split("\n")
+    .map((line) => line.trim())
+    .filter(Boolean)
+    .map((line) => {
+      const priceMatch = line.match(/\$?([0-9]+(?:\.[0-9]{1,2})?)\s*$/);
+      const price = priceMatch?.[1] ?? "0";
+      const withoutPrice = priceMatch ? line.slice(0, priceMatch.index).trim() : line;
+      const [rawName, ...descriptionParts] = withoutPrice.split(/\s[-–—]\s|:/);
+      return {
+        ...blankDraftMenuItem(categoryId),
+        name: rawName.trim(),
+        description: descriptionParts.join(" - ").trim(),
+        price,
+        station,
+      };
+    })
+    .filter((item) => item.name.length > 0);
+}
+
+function MenuEditor({
+  categories,
+  menuItems,
+  setCategories,
+  setMenuItems,
+}: {
+  categories: MenuCategory[];
+  menuItems: MenuItem[];
+  setCategories: (categories: MenuCategory[]) => void;
+  setMenuItems: (items: MenuItem[]) => void;
+}) {
+  const [tab, setTab] = useState<MenuEditorTab>("manual");
+  const [newCategoryName, setNewCategoryName] = useState("");
+  const [draft, setDraft] = useState<DraftMenuItem>(() => blankDraftMenuItem(categories[0]?.id ?? "cat-custom"));
+  const [scanText, setScanText] = useState("Long Island Iced Tea - Vodka, gin, rum, tequila, triple sec, cola - $16\nDirty Shirley Temple - Vodka, grenadine, ginger ale - $13");
+  const [scanCategoryId, setScanCategoryId] = useState(categories[0]?.id ?? "cat-custom");
+  const [scanStation, setScanStation] = useState<FulfillmentStation>("bar");
+  const [menuPhoto, setMenuPhoto] = useState<ImportedMenuPhoto | null>(null);
+  const [translateLanguage, setTranslateLanguage] = useState("Spanish");
+
+  const categoryCounts = useMemo(() => {
+    return categories.map((category) => ({
+      ...category,
+      count: menuItems.filter((item) => item.categoryId === category.id).length,
+    }));
+  }, [categories, menuItems]);
+
+  function saveDraftItem() {
+    if (!draft.name.trim()) return;
+    const nextItem = draftToMenuItem(draft);
+    setMenuItems(menuItems.some((item) => item.id === nextItem.id) ? menuItems.map((item) => (item.id === nextItem.id ? nextItem : item)) : [nextItem, ...menuItems]);
+    setDraft(blankDraftMenuItem(draft.categoryId));
+  }
+
+  function addCategory() {
+    const name = newCategoryName.trim();
+    if (!name) return;
+    const nextCategory: MenuCategory = {
+      id: makeId("cat"),
+      name,
+      station: "kitchen",
+      color: "slate",
+    };
+    setCategories([...categories, nextCategory]);
+    setNewCategoryName("");
+    setDraft({ ...draft, categoryId: nextCategory.id });
+    setScanCategoryId(nextCategory.id);
+  }
+
+  function importScannedItems() {
+    const drafts = parseMenuTextToDrafts(scanText, scanCategoryId, scanStation);
+    if (drafts.length === 0) return;
+    setMenuItems([...drafts.map(draftToMenuItem), ...menuItems]);
+  }
+
+  function onPhotoSelected(file: File | undefined) {
+    if (!file) return;
+    const reader = new FileReader();
+    reader.onload = () => setMenuPhoto({ name: file.name, dataUrl: String(reader.result) });
+    reader.readAsDataURL(file);
+  }
+
+  const exportText = menuItems
+    .map((item) => `${item.name} — ${item.description || "No description"} — ${money(item.price)}`)
+    .join("\n");
+
   return (
-    <Panel title="Menu categories, items, modifiers">
-      <div className="grid gap-3 lg:grid-cols-2">
-        {menuItems.map((item) => (
-          <div className="row-card" key={item.id}>
-            <div>
-              <p className="font-semibold">{item.name}</p>
-              <p className="text-sm text-slate-500 dark:text-slate-400">
-                {money(item.price)} · {stationLabels[item.station]} · {item.modifierGroups?.map((group) => group.name).join(", ") || "No modifiers"}
-              </p>
+    <div className="space-y-5">
+      <Panel title="Menu Editor">
+        <div className="grid gap-4 xl:grid-cols-[1fr_360px]">
+          <div>
+            <p className="text-sm text-slate-600 dark:text-slate-300">
+              Manage categories, scan a photo of your current menu, and keep prices, ingredients, variants, add-ons, and modifiers editable.
+            </p>
+            <div className="mt-4 grid gap-2 sm:grid-cols-3">
+              {(["manual", "scan", "translate"] as MenuEditorTab[]).map((mode) => (
+                <button className={cx("btn", tab === mode ? "primary" : "secondary")} key={mode} onClick={() => setTab(mode)}>
+                  {mode === "manual" && "Manual"}
+                  {mode === "scan" && "Scan Menu"}
+                  {mode === "translate" && "Translate"}
+                </button>
+              ))}
             </div>
-            <button
-              className={cx("btn compact", item.available === false ? "danger" : "secondary")}
-              onClick={() => setMenuItems(menuItems.map((menuItem) => (menuItem.id === item.id ? { ...menuItem, available: item.available === false } : menuItem)))}
-            >
-              {item.available === false ? "Enable" : "Disable"}
-            </button>
           </div>
-        ))}
+          <div className="rounded-2xl border border-teal-200 bg-teal-50 p-4 text-sm text-teal-950 dark:border-teal-400/30 dark:bg-teal-950/30 dark:text-teal-100">
+            <p className="font-semibold">All editor tools unlocked</p>
+            <p className="mt-1">Manual entry, image upload, category control, variants, add-ons, ingredients, availability, and translation prep are available in this preview.</p>
+          </div>
+        </div>
+      </Panel>
+
+      {tab === "manual" && (
+        <div className="grid gap-5 xl:grid-cols-[minmax(0,1fr)_420px]">
+          <Panel title="Categories">
+            <div className="mb-4 grid gap-3 sm:grid-cols-[1fr_auto]">
+              <input className="field" value={newCategoryName} onChange={(event) => setNewCategoryName(event.target.value)} placeholder="New category name, e.g. Cocktails" />
+              <button className="btn primary" onClick={addCategory}>
+                <Icon name="plus" className="size-4" />
+                Add Category
+              </button>
+            </div>
+            <div className="grid gap-3 md:grid-cols-2">
+              {categoryCounts.map((category) => (
+                <div className="rounded-2xl border border-slate-200 bg-slate-50 p-4 dark:border-white/10 dark:bg-white/5" key={category.id}>
+                  <div className="flex items-center justify-between gap-3">
+                    <div>
+                      <p className="text-lg font-semibold">{category.name}</p>
+                      <p className="text-sm text-slate-500 dark:text-slate-400">{category.count} items · {stationLabels[category.station]}</p>
+                    </div>
+                    <button className="btn compact secondary" onClick={() => setDraft({ ...blankDraftMenuItem(category.id), station: category.station })}>
+                      <Icon name="plus" className="size-4" />
+                      Item
+                    </button>
+                  </div>
+                </div>
+              ))}
+            </div>
+          </Panel>
+
+          <Panel title={draft.id ? "Edit item" : "Add item"}>
+            <MenuItemDraftForm categories={categories} draft={draft} setDraft={setDraft} />
+            <button className="btn primary mt-4 w-full" disabled={!draft.name.trim()} onClick={saveDraftItem}>
+              {draft.id ? "Save item changes" : "Add item to menu"}
+            </button>
+          </Panel>
+        </div>
+      )}
+
+      {tab === "scan" && (
+        <div className="grid gap-5 xl:grid-cols-[420px_minmax(0,1fr)]">
+          <Panel title="Upload current menu photo">
+            <label className="block rounded-2xl border-2 border-dashed border-slate-300 bg-slate-50 p-5 text-center dark:border-white/10 dark:bg-white/5">
+              <input className="sr-only" type="file" accept="image/*" onChange={(event) => onPhotoSelected(event.target.files?.[0])} />
+              <span className="text-lg font-semibold">Tap to add menu picture</span>
+              <span className="mt-2 block text-sm text-slate-500 dark:text-slate-400">JPG, PNG, or phone screenshot. The image stays in this browser preview.</span>
+            </label>
+            {menuPhoto ? (
+              <div className="mt-4 overflow-hidden rounded-2xl border border-slate-200 dark:border-white/10">
+                {/* eslint-disable-next-line @next/next/no-img-element */}
+                <img alt={`Uploaded menu ${menuPhoto.name}`} className="max-h-96 w-full object-contain bg-white" src={menuPhoto.dataUrl} />
+              </div>
+            ) : (
+              <EmptyState title="No menu photo uploaded" body="Upload a picture so you can reference it while adding items." />
+            )}
+            <div className="mt-4 rounded-xl border border-amber-200 bg-amber-50 p-3 text-sm text-amber-900 dark:border-amber-400/30 dark:bg-amber-950/30 dark:text-amber-100">
+              Automatic reading from a photo requires an OCR or AI vision API key. This preview does not fake that. For now, paste the menu text below and it will import real editable items.
+            </div>
+          </Panel>
+
+          <Panel title="Import menu text into editable items">
+            <div className="grid gap-3 sm:grid-cols-2">
+              <label className="text-sm font-semibold">
+                Import category
+                <select className="field mt-2" value={scanCategoryId} onChange={(event) => setScanCategoryId(event.target.value)}>
+                  {categories.map((category) => <option key={category.id} value={category.id}>{category.name}</option>)}
+                </select>
+              </label>
+              <label className="text-sm font-semibold">
+                Station
+                <select className="field mt-2" value={scanStation} onChange={(event) => setScanStation(event.target.value as FulfillmentStation)}>
+                  {Object.entries(stationLabels).map(([key, label]) => <option key={key} value={key}>{label}</option>)}
+                </select>
+              </label>
+            </div>
+            <label className="mt-4 block text-sm font-semibold">
+              Paste menu lines
+              <textarea className="field mt-2 min-h-44" value={scanText} onChange={(event) => setScanText(event.target.value)} />
+            </label>
+            <p className="mt-2 text-sm text-slate-500 dark:text-slate-400">Best format: Item name - ingredients or description - $13. Each line becomes one editable menu item.</p>
+            <button className="btn primary mt-4" onClick={importScannedItems}>
+              <Icon name="plus" className="size-4" />
+              Add scanned items
+            </button>
+          </Panel>
+        </div>
+      )}
+
+      {tab === "translate" && (
+        <Panel title="Translate menu prep">
+          <div className="grid gap-4 lg:grid-cols-[280px_1fr]">
+            <div>
+              <label className="text-sm font-semibold">
+                Target language
+                <select className="field mt-2" value={translateLanguage} onChange={(event) => setTranslateLanguage(event.target.value)}>
+                  {['Spanish', 'Korean', 'Chinese', 'Japanese', 'Vietnamese', 'French'].map((language) => <option key={language}>{language}</option>)}
+                </select>
+              </label>
+              <div className="mt-4 rounded-xl border border-amber-200 bg-amber-50 p-3 text-sm text-amber-900 dark:border-amber-400/30 dark:bg-amber-950/30 dark:text-amber-100">
+                Real automatic translation needs a translation or AI API key. This section prepares the exact menu text to send once that service is connected.
+              </div>
+            </div>
+            <textarea className="field min-h-80 font-mono text-sm" readOnly value={`Translate this restaurant menu to ${translateLanguage}:\n\n${exportText}`} />
+          </div>
+        </Panel>
+      )}
+
+      <Panel title="Current menu items">
+        <div className="grid gap-3 lg:grid-cols-2">
+          {menuItems.map((item) => (
+            <div className="row-card" key={item.id}>
+              <div>
+                <p className="font-semibold">{item.name}</p>
+                <p className="text-sm text-slate-500 dark:text-slate-400">
+                  {money(item.price)} · {stationLabels[item.station]} · {item.modifierGroups?.map((group) => group.name).join(", ") || "No modifiers"}
+                </p>
+              </div>
+              <div className="flex flex-wrap justify-end gap-2">
+                <button className="btn compact secondary" onClick={() => { setDraft(menuItemToDraft(item)); setTab("manual"); }}>Edit</button>
+                <button
+                  className={cx("btn compact", item.available === false ? "danger" : "secondary")}
+                  onClick={() => setMenuItems(menuItems.map((menuItem) => (menuItem.id === item.id ? { ...menuItem, available: item.available === false } : menuItem)))}
+                >
+                  {item.available === false ? "Enable" : "Disable"}
+                </button>
+                <button className="btn compact danger" onClick={() => setMenuItems(menuItems.filter((menuItem) => menuItem.id !== item.id))}>Delete</button>
+              </div>
+            </div>
+          ))}
+        </div>
+      </Panel>
+    </div>
+  );
+}
+
+function MenuItemDraftForm({
+  categories,
+  draft,
+  setDraft,
+}: {
+  categories: MenuCategory[];
+  draft: DraftMenuItem;
+  setDraft: (draft: DraftMenuItem) => void;
+}) {
+  return (
+    <div className="space-y-4">
+      <label className="block text-sm font-semibold">
+        Category
+        <select className="field mt-2" value={draft.categoryId} onChange={(event) => setDraft({ ...draft, categoryId: event.target.value })}>
+          {categories.map((category) => <option key={category.id} value={category.id}>{category.name}</option>)}
+        </select>
+      </label>
+      <label className="block text-sm font-semibold">
+        Item Name
+        <input className="field mt-2" value={draft.name} onChange={(event) => setDraft({ ...draft, name: event.target.value })} placeholder="Dirty Shirley Temple" />
+      </label>
+      <label className="block text-sm font-semibold">
+        Description
+        <textarea className="field mt-2 min-h-24" value={draft.description} onChange={(event) => setDraft({ ...draft, description: event.target.value })} placeholder="Vodka, grenadine, ginger ale" />
+      </label>
+      <div className="grid gap-3 sm:grid-cols-2">
+        <label className="block text-sm font-semibold">
+          Base Price
+          <input className="field mt-2" inputMode="decimal" value={draft.price} onChange={(event) => setDraft({ ...draft, price: event.target.value })} placeholder="13" />
+        </label>
+        <label className="block text-sm font-semibold">
+          Station
+          <select className="field mt-2" value={draft.station} onChange={(event) => setDraft({ ...draft, station: event.target.value as FulfillmentStation })}>
+            {Object.entries(stationLabels).map(([key, label]) => <option key={key} value={key}>{label}</option>)}
+          </select>
+        </label>
       </div>
-    </Panel>
+      <label className="block text-sm font-semibold">
+        Ingredients
+        <textarea className="field mt-2 min-h-20" value={draft.ingredientsText} onChange={(event) => setDraft({ ...draft, ingredientsText: event.target.value })} placeholder="Vodka, grenadine, ginger ale" />
+      </label>
+      <label className="block text-sm font-semibold">
+        Variants / Sub-options
+        <textarea className="field mt-2 min-h-20" value={draft.variantsText} onChange={(event) => setDraft({ ...draft, variantsText: event.target.value })} placeholder="Mix 16&#10;Rocks 12&#10;Shot 10" />
+        <span className="mt-1 block text-xs font-normal text-slate-500 dark:text-slate-400">If variants are set, each variant can carry its own price for staff reference.</span>
+      </label>
+      <label className="block text-sm font-semibold">
+        Add-ons & Modifications
+        <textarea className="field mt-2 min-h-20" value={draft.addOnsText} onChange={(event) => setDraft({ ...draft, addOnsText: event.target.value })} placeholder="Less ice 0&#10;Extra shot 5" />
+        <span className="mt-1 block text-xs font-normal text-slate-500 dark:text-slate-400">Set price to 0 for free modifications like less ice or no salt.</span>
+      </label>
+      <label className="block text-sm font-semibold">
+        Internal notes
+        <textarea className="field mt-2 min-h-20" value={draft.notes} onChange={(event) => setDraft({ ...draft, notes: event.target.value })} placeholder="86 after 10pm, contains nuts, spicy warning, etc." />
+      </label>
+    </div>
   );
 }
 
