@@ -31,6 +31,7 @@ The first working version is intentionally local-state only. It does not require
 - Fast menu entry with categories, search, favorites, and large tap targets
 - Table, room, area, bar, patio, and truck-window assignment
 - Menu items with stations, modifiers, add-ons, notes, quantity controls, and availability toggles
+- Menu Editor file upload for menu photos, screenshots, and PDFs with text import into editable items
 - Discounts, tax, tips, service charge, subtotal, and total calculations
 - Split-order calculator
 - Kitchen and bar ticket boards with item status changes

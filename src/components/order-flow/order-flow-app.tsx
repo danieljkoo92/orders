@@ -791,9 +791,11 @@ type DraftMenuItem = {
   notes: string;
 };
 
-type ImportedMenuPhoto = {
+type ImportedMenuFile = {
   name: string;
   dataUrl: string;
+  type: string;
+  size: number;
 };
 
 const blankDraftMenuItem = (categoryId: string): DraftMenuItem => ({
@@ -908,7 +910,7 @@ function MenuEditor({
   const [scanText, setScanText] = useState("Long Island Iced Tea - Vodka, gin, rum, tequila, triple sec, cola - $16\nDirty Shirley Temple - Vodka, grenadine, ginger ale - $13");
   const [scanCategoryId, setScanCategoryId] = useState(categories[0]?.id ?? "cat-custom");
   const [scanStation, setScanStation] = useState<FulfillmentStation>("bar");
-  const [menuPhoto, setMenuPhoto] = useState<ImportedMenuPhoto | null>(null);
+  const [menuFile, setMenuFile] = useState<ImportedMenuFile | null>(null);
   const [translateLanguage, setTranslateLanguage] = useState("Spanish");
 
   const categoryCounts = useMemo(() => {
@@ -946,10 +948,10 @@ function MenuEditor({
     setMenuItems([...drafts.map(draftToMenuItem), ...menuItems]);
   }
 
-  function onPhotoSelected(file: File | undefined) {
+  function onMenuFileSelected(file: File | undefined) {
     if (!file) return;
     const reader = new FileReader();
-    reader.onload = () => setMenuPhoto({ name: file.name, dataUrl: String(reader.result) });
+    reader.onload = () => setMenuFile({ name: file.name, dataUrl: String(reader.result), type: file.type, size: file.size });
     reader.readAsDataURL(file);
   }
 
@@ -1021,22 +1023,36 @@ function MenuEditor({
 
       {tab === "scan" && (
         <div className="grid gap-5 xl:grid-cols-[420px_minmax(0,1fr)]">
-          <Panel title="Upload current menu photo">
-            <label className="block rounded-2xl border-2 border-dashed border-slate-300 bg-slate-50 p-5 text-center dark:border-white/10 dark:bg-white/5">
-              <input className="sr-only" type="file" accept="image/*" onChange={(event) => onPhotoSelected(event.target.files?.[0])} />
-              <span className="text-lg font-semibold">Tap to add menu picture</span>
-              <span className="mt-2 block text-sm text-slate-500 dark:text-slate-400">JPG, PNG, or phone screenshot. The image stays in this browser preview.</span>
+          <Panel title="Upload current menu file">
+            <label className="block cursor-pointer rounded-2xl border-2 border-dashed border-slate-300 bg-slate-50 p-5 text-center transition hover:border-teal-400 hover:bg-teal-50 dark:border-white/10 dark:bg-white/5 dark:hover:border-teal-300/60 dark:hover:bg-teal-950/20">
+              <input className="sr-only" type="file" accept="image/*,application/pdf,.pdf" onChange={(event) => onMenuFileSelected(event.target.files?.[0])} />
+              <span className="text-lg font-semibold">Tap to add menu picture or PDF</span>
+              <span className="mt-2 block text-sm text-slate-500 dark:text-slate-400">JPG, PNG, phone screenshots, or PDF menus. The file stays in this browser preview.</span>
             </label>
-            {menuPhoto ? (
-              <div className="mt-4 overflow-hidden rounded-2xl border border-slate-200 dark:border-white/10">
-                {/* eslint-disable-next-line @next/next/no-img-element */}
-                <img alt={`Uploaded menu ${menuPhoto.name}`} className="max-h-96 w-full object-contain bg-white" src={menuPhoto.dataUrl} />
+            {menuFile ? (
+              <div className="mt-4 overflow-hidden rounded-2xl border border-slate-200 bg-white dark:border-white/10 dark:bg-white/5">
+                <div className="border-b border-slate-200 p-3 text-sm dark:border-white/10">
+                  <p className="font-semibold text-slate-900 dark:text-slate-100">{menuFile.name}</p>
+                  <p className="text-slate-500 dark:text-slate-400">{menuFile.type || "Menu file"} · {(menuFile.size / 1024 / 1024).toFixed(2)} MB</p>
+                </div>
+                {menuFile.type === "application/pdf" || menuFile.name.toLowerCase().endsWith(".pdf") ? (
+                  <object className="h-96 w-full bg-slate-100" data={menuFile.dataUrl} type="application/pdf">
+                    <div className="p-4 text-sm text-slate-600">
+                      This browser cannot preview the PDF inline. The file was still uploaded for reference; open it from your device and paste menu lines into the importer.
+                    </div>
+                  </object>
+                ) : (
+                  <>
+                    {/* eslint-disable-next-line @next/next/no-img-element */}
+                    <img alt={`Uploaded menu ${menuFile.name}`} className="max-h-96 w-full object-contain bg-white" src={menuFile.dataUrl} />
+                  </>
+                )}
               </div>
             ) : (
-              <EmptyState title="No menu photo uploaded" body="Upload a picture so you can reference it while adding items." />
+              <EmptyState title="No menu file uploaded" body="Upload a picture or PDF so you can reference it while adding items." />
             )}
             <div className="mt-4 rounded-xl border border-amber-200 bg-amber-50 p-3 text-sm text-amber-900 dark:border-amber-400/30 dark:bg-amber-950/30 dark:text-amber-100">
-              Automatic reading from a photo requires an OCR or AI vision API key. This preview does not fake that. For now, paste the menu text below and it will import real editable items.
+              Automatic reading from an image or PDF requires OCR or an AI vision/document API key. This preview does not fake that. For now, upload the file for reference, paste the menu text below, and it will import real editable items.
             </div>
           </Panel>
 
