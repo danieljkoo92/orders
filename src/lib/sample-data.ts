@@ -8,6 +8,7 @@ import type {
   OrderItem,
   Settings,
   Staff,
+  StoreConfig,
   TableRoom,
 } from "@/types/order-flow";
 
@@ -31,12 +32,77 @@ export const location: Location = {
   timezone: "America/New_York",
 };
 
+
+export const defaultStoreConfig: StoreConfig = {
+  version: 1,
+  businessType: "Restaurant",
+  businessName: "Order Flow",
+  logoText: "OF",
+  brandTone: "Fast, calm, service operations",
+  primaryColor: "#f97316",
+  accentColor: "#0f766e",
+  entitySingular: "Table",
+  entityPlural: "Tables",
+  orderName: "Order",
+  navigation: {
+    dashboard: "Home",
+    orders: "Order",
+    kitchen: "Kitchen",
+    bar: "Bar",
+    manager: "Manager",
+    menu: "Menu",
+    areas: "Tables",
+    staff: "Staff",
+    reservations: "Reservations",
+    billing: "Billing",
+    history: "History",
+    settings: "Owner Settings",
+  },
+  stationLabels: { kitchen: "Kitchen", bar: "Bar", service: "Service" },
+  tableStatusLabels: {
+    open: "Open",
+    seated: "Seated",
+    ordering: "Ordering",
+    served: "Served",
+    "needs-help": "Needs help",
+    cleaning: "Cleaning",
+  },
+  orderStatusLabels: {
+    draft: "Draft",
+    sent: "Sent",
+    preparing: "Preparing",
+    ready: "Ready",
+    served: "Served",
+    paid: "Paid",
+    cancelled: "Cancelled",
+  },
+  receiptHeader: "Order Flow",
+  receiptFooter: "Thank you for visiting.",
+  reservationsEnabled: true,
+  packagesEnabled: true,
+  toGoEnabled: true,
+  tabOrdersEnabled: true,
+  allowedOrderModes: ["Tables", "To-Go"],
+  floorSections: ["Dining Room", "Bar", "Patio", "Counter"],
+  staffRoles: ["Owner", "Manager", "Server", "Bartender", "Kitchen"],
+  permissions: {
+    Owner: ["all"],
+    Manager: ["orders", "menu", "billing", "staff"],
+    Server: ["orders", "billing"],
+    Bartender: ["orders", "bar"],
+    Kitchen: ["kitchen"],
+  },
+  specials: [
+    { id: "special-happy-hour", name: "Happy Hour", price: 8, description: "Owner-editable special", active: true },
+  ],
+};
+
 export const areas: Area[] = [
   { id: "area-main", name: "Dining Room", type: "Dining" },
   { id: "area-bar", name: "Bar Rail", type: "Bar" },
   { id: "area-patio", name: "Patio", type: "Patio" },
-  { id: "area-karaoke", name: "Karaoke Rooms", type: "Karaoke" },
-  { id: "area-truck", name: "Truck Window", type: "Truck" },
+  { id: "area-rooms", name: "Private Rooms", type: "Rooms" },
+  { id: "area-counter", name: "Counter", type: "Counter" },
 ];
 
 export const tables: TableRoom[] = [
@@ -47,9 +113,9 @@ export const tables: TableRoom[] = [
   { id: "bar-1", areaId: "area-bar", name: "Bar 1", seats: 1, status: "ordering" },
   { id: "bar-2", areaId: "area-bar", name: "Bar 2", seats: 1, status: "open" },
   { id: "patio-7", areaId: "area-patio", name: "Patio 7", seats: 4, status: "needs-help" },
-  { id: "room-5", areaId: "area-karaoke", name: "Room 5", seats: 8, status: "ordering" },
-  { id: "room-8", areaId: "area-karaoke", name: "Room 8", seats: 10, status: "seated" },
-  { id: "truck-1", areaId: "area-truck", name: "Window", seats: 0, status: "open" },
+  { id: "room-5", areaId: "area-rooms", name: "Room 5", seats: 8, status: "ordering" },
+  { id: "room-8", areaId: "area-rooms", name: "Room 8", seats: 10, status: "seated" },
+  { id: "truck-1", areaId: "area-counter", name: "Window", seats: 0, status: "open" },
 ];
 
 export const categories: MenuCategory[] = [

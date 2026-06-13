@@ -1,11 +1,12 @@
 "use client";
 
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { Icon, type IconName } from "@/components/order-flow/icons";
 import {
   areas as seedAreas,
   categories as seedCategories,
   defaultSettings,
+  defaultStoreConfig,
   location,
   menuItems as seedMenuItems,
   orders as seedOrders,
@@ -14,6 +15,7 @@ import {
 } from "@/lib/sample-data";
 import { compactTime, itemTotal, makeId, money, orderTotals, shortDate } from "@/lib/order-math";
 import type {
+  BusinessType,
   FulfillmentStation,
   MenuCategory,
   MenuItem,
@@ -21,8 +23,10 @@ import type {
   OrderItem,
   OrderStatus,
   PageKey,
+  Reservation,
   Settings,
   Staff,
+  StoreConfig,
   TableRoom,
   VoiceParseResult,
 } from "@/types/order-flow";
@@ -30,26 +34,125 @@ import type {
 type Toast = { id: string; message: string; tone: "success" | "warning" | "info" };
 type Modal = "voice" | "pin" | "receipt" | "split" | null;
 
-const nav: Array<{ key: PageKey; label: string; icon: IconName }> = [
-  { key: "dashboard", label: "Dashboard", icon: "dashboard" },
-  { key: "orders", label: "Take Orders", icon: "orders" },
-  { key: "kitchen", label: "Kitchen View", icon: "kitchen" },
-  { key: "bar", label: "Bar View", icon: "bar" },
-  { key: "manager", label: "Manager View", icon: "manager" },
-  { key: "menu", label: "Menu Editor", icon: "menu" },
-  { key: "areas", label: "Areas/Tables/Rooms", icon: "areas" },
-  { key: "staff", label: "Staff", icon: "staff" },
-  { key: "history", label: "Order History", icon: "history" },
-  { key: "settings", label: "Settings", icon: "settings" },
+const nav: Array<{ key: PageKey; icon: IconName }> = [
+  { key: "dashboard", icon: "dashboard" },
+  { key: "orders", icon: "orders" },
+  { key: "kitchen", icon: "kitchen" },
+  { key: "bar", icon: "bar" },
+  { key: "reservations", icon: "history" },
+  { key: "billing", icon: "receipt" },
+  { key: "manager", icon: "manager" },
+  { key: "menu", icon: "menu" },
+  { key: "areas", icon: "areas" },
+  { key: "staff", icon: "staff" },
+  { key: "history", icon: "history" },
+  { key: "settings", icon: "settings" },
 ];
 
-const stationLabels: Record<FulfillmentStation, string> = {
-  kitchen: "Kitchen",
-  bar: "Bar",
-  service: "Service",
-};
+const storeStorageKey = "order-flow-store-v2";
+
+const businessTypes: BusinessType[] = ["Restaurant", "Cafe", "Bar", "Karaoke", "Lounge", "Private Rooms", "Table Service", "Counter Service", "Custom"];
+
+const entityLabelOptions = ["Tables", "Rooms", "Booths", "Sections", "Tabs", "Lanes", "Stations"];
 
 const statusFlow: OrderStatus[] = ["draft", "sent", "preparing", "ready", "served", "paid"];
+
+function storePreset(type: BusinessType, current: StoreConfig = defaultStoreConfig): StoreConfig {
+  const base = { ...current, businessType: type, navigation: { ...current.navigation } };
+  if (type === "Karaoke" || type === "Private Rooms") {
+    return {
+      ...base,
+      entitySingular: "Room",
+      entityPlural: "Rooms",
+      orderName: "Room Order",
+      packagesEnabled: true,
+      reservationsEnabled: true,
+      tabOrdersEnabled: true,
+      toGoEnabled: false,
+      allowedOrderModes: ["Rooms", "Tabs"],
+      floorSections: ["Private Rooms", "Bar", "Service"],
+      navigation: { ...base.navigation, dashboard: "Home", orders: "Order", areas: "Rooms", reservations: "Reservations", billing: "Billing" },
+    };
+  }
+  if (type === "Bar" || type === "Cafe" || type === "Counter Service") {
+    return {
+      ...base,
+      entitySingular: type === "Counter Service" ? "Station" : "Tab",
+      entityPlural: type === "Counter Service" ? "Stations" : "Tabs",
+      orderName: type === "Cafe" ? "Cafe Order" : "Tab",
+      packagesEnabled: false,
+      reservationsEnabled: type !== "Counter Service",
+      tabOrdersEnabled: true,
+      toGoEnabled: true,
+      allowedOrderModes: ["Tabs", "Tables", "To-Go"],
+      floorSections: ["Counter", "Bar", "Tables", "To-Go"],
+      navigation: { ...base.navigation, areas: type === "Counter Service" ? "Stations" : "Tabs", reservations: "Reservations" },
+    };
+  }
+  return {
+    ...base,
+    entitySingular: "Table",
+    entityPlural: "Tables",
+    orderName: "Order",
+    packagesEnabled: type === "Lounge",
+    reservationsEnabled: true,
+    tabOrdersEnabled: true,
+    toGoEnabled: type === "Restaurant" || type === "Table Service",
+    allowedOrderModes: ["Tables", "To-Go"],
+    floorSections: ["Dining Room", "Bar", "Patio", "Counter"],
+    navigation: { ...base.navigation, areas: "Tables", reservations: "Reservations" },
+  };
+}
+
+function loadStoreConfig(): StoreConfig {
+  if (typeof window === "undefined") return defaultStoreConfig;
+  try {
+    const saved = window.localStorage.getItem(storeStorageKey);
+    if (!saved) return defaultStoreConfig;
+    const parsed = JSON.parse(saved) as Partial<StoreConfig>;
+    return {
+      ...defaultStoreConfig,
+      ...parsed,
+      navigation: { ...defaultStoreConfig.navigation, ...parsed.navigation },
+      stationLabels: { ...defaultStoreConfig.stationLabels, ...parsed.stationLabels },
+      tableStatusLabels: { ...defaultStoreConfig.tableStatusLabels, ...parsed.tableStatusLabels },
+      orderStatusLabels: { ...defaultStoreConfig.orderStatusLabels, ...parsed.orderStatusLabels },
+      permissions: { ...defaultStoreConfig.permissions, ...parsed.permissions },
+      specials: parsed.specials ?? defaultStoreConfig.specials,
+    };
+  } catch {
+    return defaultStoreConfig;
+  }
+}
+
+function makePresetTables(type: BusinessType, config = storePreset(type)): TableRoom[] {
+  if (type === "Karaoke" || type === "Private Rooms") {
+    return [1, 2, 3, 4, 5, 6].map((number) => ({ id: `room-${number}`, areaId: "area-rooms", name: `Room ${number}`, seats: number <= 2 ? 6 : 10, status: number === 1 ? "ordering" : "open" }));
+  }
+  if (type === "Bar" || type === "Cafe" || type === "Counter Service") {
+    return [
+      { id: "tab-1", areaId: "area-bar", name: "Tab 1", seats: 1, status: "ordering" },
+      { id: "tab-2", areaId: "area-bar", name: "Tab 2", seats: 1, status: "open" },
+      { id: "table-1", areaId: "area-main", name: "Table 1", seats: 2, status: "open" },
+      { id: "togo-1", areaId: "area-counter", name: "To-Go 1", seats: 0, status: "open" },
+    ];
+  }
+  return [1, 2, 3, 4, 5, 6].map((number) => ({ id: `table-${number}`, areaId: "area-main", name: `${config.entitySingular} ${number}`, seats: number <= 2 ? 2 : 4, status: number === 1 ? "seated" : "open" }));
+}
+
+function makeReservation(entity: TableRoom): Reservation {
+  return {
+    id: makeId("reservation"),
+    guestName: "Walk-in guest",
+    entityId: entity.id,
+    entityName: entity.name,
+    partySize: Math.max(entity.seats, 1),
+    startsAt: new Date(Date.now() + 60 * 60_000).toISOString().slice(0, 16),
+    status: "Booked",
+    notes: "Owner-editable reservation",
+  };
+}
+
 
 function cx(...classes: Array<string | false | null | undefined>) {
   return classes.filter(Boolean).join(" ");
@@ -111,25 +214,32 @@ function parseVoiceOrder(input: string): VoiceParseResult {
 
 export function OrderFlowApp() {
   const [activePage, setActivePage] = useState<PageKey>("orders");
+  const [storeConfig, setStoreConfig] = useState<StoreConfig>(() => loadStoreConfig());
   const [orders, setOrders] = useState<Order[]>(seedOrders);
   const [tables, setTables] = useState<TableRoom[]>(seedTables);
   const [categories, setCategories] = useState<MenuCategory[]>(seedCategories);
   const [menuItems, setMenuItems] = useState<MenuItem[]>(seedMenuItems);
   const [staff, setStaff] = useState<Staff[]>(seedStaff);
   const [settings, setSettings] = useState<Settings>(defaultSettings);
-  const [selectedTableId, setSelectedTableId] = useState("room-5");
+  const [selectedTableId, setSelectedTableId] = useState(seedTables[0]?.id ?? "table-1");
+  const [reservations, setReservations] = useState<Reservation[]>(() => [makeReservation(seedTables[0])]);
   const [selectedCategory, setSelectedCategory] = useState("all");
   const [search, setSearch] = useState("");
   const [draftOrderId, setDraftOrderId] = useState("order-draft");
   const [modal, setModal] = useState<Modal>(null);
   const [pin, setPin] = useState("");
   const [voidTarget, setVoidTarget] = useState<string | null>(null);
-  const [voiceText, setVoiceText] = useState("Room 5 wants two lychee sojus, one coke, and fries with no salt.");
+  const [voiceText, setVoiceText] = useState("Table 1 wants two lychee sojus, one coke, and fries with no salt.");
   const [voiceResult, setVoiceResult] = useState<VoiceParseResult | null>(null);
   const [toasts, setToasts] = useState<Toast[]>([]);
 
+  useEffect(() => {
+    window.localStorage.setItem(storeStorageKey, JSON.stringify(storeConfig));
+  }, [storeConfig]);
+
   const selectedTable = tables.find((table) => table.id === selectedTableId) ?? tables[0];
   const draftOrder = orders.find((order) => order.id === draftOrderId) ?? makeDraftOrder(selectedTable);
+  const stationLabels = storeConfig.stationLabels;
 
   const visibleMenuItems = useMemo(() => {
     return menuItems.filter((item) => {
@@ -144,6 +254,7 @@ export function OrderFlowApp() {
 
   const liveOrders = orders.filter((order) => order.status !== "paid" && order.status !== "cancelled");
   const totals = orderTotals(draftOrder);
+  const themedStyle = { "--brand-primary": storeConfig.primaryColor, "--brand-accent": storeConfig.accentColor } as React.CSSProperties;
 
   function makeDraftOrder(table: TableRoom): Order {
     const area = seedAreas.find((item) => item.id === table.areaId);
@@ -189,11 +300,11 @@ export function OrderFlowApp() {
     const existing = orders.find((order) => order.tableId === tableId && order.status !== "paid" && order.status !== "cancelled");
     if (existing) {
       setDraftOrderId(existing.id);
-      notify(`Loaded ${existing.tableName} order`, "info");
+      notify(`Loaded ${existing.tableName} ${storeConfig.orderName.toLowerCase()}`, "info");
     } else {
       const next = makeDraftOrder(table);
       upsertDraft(next);
-      notify(`Started order for ${table.name}`, "success");
+      notify(`Started ${storeConfig.orderName.toLowerCase()} for ${table.name}`, "success");
     }
   }
 
@@ -230,14 +341,14 @@ export function OrderFlowApp() {
       updatedAt: new Date().toISOString(),
     });
     setTables((current) => current.map((table) => (table.id === draftOrder.tableId ? { ...table, status: "ordering" } : table)));
-    notify("Order sent to kitchen and bar tickets.", "success");
+    notify(`${storeConfig.orderName} sent to ${stationLabels.kitchen} and ${stationLabels.bar}.`, "success");
   }
 
   function changeOrderStatus(orderId: string, status: OrderStatus) {
     setOrders((current) =>
       current.map((order) => (order.id === orderId ? { ...order, status, updatedAt: new Date().toISOString() } : order)),
     );
-    notify(`Order marked ${status}.`, "success");
+    notify(`${storeConfig.orderName} marked ${storeConfig.orderStatusLabels[status]}.`, "success");
   }
 
   function changeTicketItem(itemId: string, status: OrderItem["status"]) {
@@ -284,22 +395,36 @@ export function OrderFlowApp() {
     notify("Voice order reviewed and added.", "success");
   }
 
-  const pageTitle = nav.find((item) => item.key === activePage)?.label ?? "Order Flow";
+  function applyBusinessType(type: BusinessType) {
+    const nextConfig = storePreset(type, storeConfig);
+    const nextTables = makePresetTables(type, nextConfig);
+    setStoreConfig(nextConfig);
+    setTables(nextTables);
+    setSelectedTableId(nextTables[0]?.id ?? selectedTableId);
+    setReservations([makeReservation(nextTables[0] ?? tables[0])]);
+    notify(`${type} defaults applied. You can still edit every label and setting.`, "success");
+  }
+
+  function updateStoreConfig(patch: Partial<StoreConfig>) {
+    setStoreConfig((current) => ({ ...current, ...patch }));
+  }
+
+  const pageTitle = storeConfig.navigation[activePage] ?? "Order Flow";
 
   return (
-    <div className={cx("min-h-screen", settings.darkMode ? "dark bg-zinc-950" : "bg-slate-100")}>
+    <div className={cx("min-h-screen", settings.darkMode ? "dark bg-zinc-950" : "bg-slate-100")} style={themedStyle}>
       <div className="flex min-h-screen text-slate-950 dark:text-slate-100">
         <aside className="fixed inset-y-0 left-0 z-30 hidden w-72 flex-col bg-zinc-950 p-4 text-white lg:flex">
-          <Brand />
+          <Brand config={storeConfig} />
           <nav className="mt-6 space-y-1">
             {nav.map((item) => (
-              <NavButton key={item.key} item={item} active={activePage === item.key} onClick={() => setActivePage(item.key)} />
+              <NavButton key={item.key} item={item} label={storeConfig.navigation[item.key]} active={activePage === item.key} onClick={() => setActivePage(item.key)} />
             ))}
           </nav>
           <div className="mt-auto rounded-2xl border border-white/10 bg-white/5 p-4">
             <p className="text-xs font-semibold uppercase tracking-[0.18em] text-teal-200">Live floor</p>
             <p className="mt-2 text-3xl font-semibold">{liveOrders.length}</p>
-            <p className="text-sm text-zinc-400">active orders across {seedAreas.length} service zones</p>
+            <p className="text-sm text-zinc-400">active {storeConfig.orderName.toLowerCase()}s across {storeConfig.floorSections.length} service zones</p>
           </div>
         </aside>
 
@@ -307,9 +432,7 @@ export function OrderFlowApp() {
           <header className="sticky top-0 z-20 border-b border-slate-200/80 bg-white/85 px-4 py-3 backdrop-blur dark:border-white/10 dark:bg-zinc-950/85 sm:px-6">
             <div className="flex flex-wrap items-center justify-between gap-3">
               <div>
-                <p className="text-xs font-semibold uppercase tracking-[0.16em] text-teal-600 dark:text-teal-300">
-                  {location.name}
-                </p>
+                <p className="text-xs font-semibold uppercase tracking-[0.16em] text-teal-600 dark:text-teal-300">{storeConfig.businessName} · {location.name}</p>
                 <h1 className="text-2xl font-semibold tracking-tight sm:text-3xl">{pageTitle}</h1>
               </div>
               <div className="flex items-center gap-2">
@@ -324,20 +447,16 @@ export function OrderFlowApp() {
             </div>
             <div className="mt-3 flex gap-2 overflow-x-auto pb-1 lg:hidden">
               {nav.map((item) => (
-                <button
-                  className={cx("mobile-tab", activePage === item.key && "mobile-tab-active")}
-                  key={item.key}
-                  onClick={() => setActivePage(item.key)}
-                >
+                <button className={cx("mobile-tab", activePage === item.key && "mobile-tab-active")} key={item.key} onClick={() => setActivePage(item.key)}>
                   <Icon name={item.icon} className="size-4" />
-                  {item.label.replace(" View", "")}
+                  {storeConfig.navigation[item.key]}
                 </button>
               ))}
             </div>
           </header>
 
           <section className="flex-1 p-4 pb-28 sm:p-6">
-            {activePage === "dashboard" && <Dashboard orders={orders} tables={tables} />}
+            {activePage === "dashboard" && <Dashboard orders={orders} tables={tables} config={storeConfig} />}
             {activePage === "orders" && (
               <TakeOrders
                 draftOrder={draftOrder}
@@ -345,6 +464,7 @@ export function OrderFlowApp() {
                 selectedTableId={selectedTableId}
                 search={search}
                 settings={settings}
+                config={storeConfig}
                 tables={tables}
                 categories={categories}
                 menuItems={visibleMenuItems}
@@ -363,23 +483,32 @@ export function OrderFlowApp() {
                 openSplit={() => setModal("split")}
               />
             )}
-            {activePage === "kitchen" && <TicketBoard station="kitchen" orders={liveOrders} changeItem={changeTicketItem} />}
-            {activePage === "bar" && <TicketBoard station="bar" orders={liveOrders} changeItem={changeTicketItem} />}
-            {activePage === "manager" && (
-              <ManagerView orders={orders} changeOrderStatus={changeOrderStatus} openReceipt={() => setModal("receipt")} />
-            )}
-            {activePage === "menu" && (
-              <MenuEditor
+            {activePage === "kitchen" && <TicketBoard station="kitchen" config={storeConfig} orders={liveOrders} changeItem={changeTicketItem} />}
+            {activePage === "bar" && <TicketBoard station="bar" config={storeConfig} orders={liveOrders} changeItem={changeTicketItem} />}
+            {activePage === "manager" && <ManagerView orders={orders} config={storeConfig} changeOrderStatus={changeOrderStatus} openReceipt={() => setModal("receipt")} />}
+            {activePage === "menu" && <MenuEditor categories={categories} menuItems={menuItems} setCategories={setCategories} setMenuItems={setMenuItems} stationLabels={stationLabels} />}
+            {activePage === "areas" && <AreasView config={storeConfig} tables={tables} setTables={setTables} />}
+            {activePage === "reservations" && <ReservationsView config={storeConfig} reservations={reservations} setReservations={setReservations} tables={tables} />}
+            {activePage === "billing" && <BillingView orders={orders} settings={settings} setSettings={setSettings} />}
+            {activePage === "staff" && <StaffView staff={staff} config={storeConfig} setStaff={setStaff} />}
+            {activePage === "history" && <HistoryView orders={orders} config={storeConfig} />}
+            {activePage === "settings" && (
+              <SettingsView
+                applyBusinessType={applyBusinessType}
                 categories={categories}
+                config={storeConfig}
                 menuItems={menuItems}
+                settings={settings}
+                staff={staff}
+                tables={tables}
                 setCategories={setCategories}
+                setConfig={updateStoreConfig}
                 setMenuItems={setMenuItems}
+                setSettings={setSettings}
+                setStaff={setStaff}
+                setTables={setTables}
               />
             )}
-            {activePage === "areas" && <AreasView tables={tables} setTables={setTables} />}
-            {activePage === "staff" && <StaffView staff={staff} setStaff={setStaff} />}
-            {activePage === "history" && <HistoryView orders={orders} />}
-            {activePage === "settings" && <SettingsView settings={settings} setSettings={setSettings} />}
           </section>
         </main>
       </div>
@@ -388,7 +517,7 @@ export function OrderFlowApp() {
         <div className="fixed inset-x-3 bottom-3 z-30 rounded-2xl border border-slate-200 bg-white p-3 shadow-2xl dark:border-white/10 dark:bg-zinc-900 lg:hidden">
           <div className="flex items-center justify-between gap-3">
             <div>
-              <p className="text-xs font-semibold uppercase tracking-[0.16em] text-slate-500">Current order</p>
+              <p className="text-xs font-semibold uppercase tracking-[0.16em] text-slate-500">Current {storeConfig.orderName.toLowerCase()}</p>
               <p className="font-semibold">{draftOrder.items.length} items · {money(totals.total)}</p>
             </div>
             <button className="btn primary" onClick={sendOrder}>
@@ -400,44 +529,29 @@ export function OrderFlowApp() {
       )}
 
       <ToastStack toasts={toasts} />
-      {modal === "voice" && (
-        <VoiceModal
-          value={voiceText}
-          result={voiceResult}
-          onChange={setVoiceText}
-          onParse={() => setVoiceResult(parseVoiceOrder(voiceText))}
-          onClose={() => setModal(null)}
-          onApply={applyVoiceOrder}
-        />
-      )}
+      {modal === "voice" && <VoiceModal value={voiceText} result={voiceResult} onChange={setVoiceText} onParse={() => setVoiceResult(parseVoiceOrder(voiceText))} onClose={() => setModal(null)} onApply={applyVoiceOrder} />}
       {modal === "pin" && (
         <ModalShell title="Manager approval" onClose={() => setModal(null)}>
           <p className="text-sm text-slate-600 dark:text-slate-300">Enter manager PIN to void this item. Demo PIN: 2468.</p>
           <input className="field mt-4" type="password" value={pin} onChange={(event) => setPin(event.target.value)} placeholder="PIN" />
-          <button className="btn danger mt-4 w-full" onClick={approveVoid}>
-            Void item
-          </button>
+          <button className="btn danger mt-4 w-full" onClick={approveVoid}>Void item</button>
         </ModalShell>
       )}
-      {modal === "receipt" && (
-        <ReceiptModal order={draftOrder} settings={settings} onClose={() => setModal(null)} />
-      )}
-      {modal === "split" && (
-        <SplitModal order={draftOrder} onClose={() => setModal(null)} />
-      )}
+      {modal === "receipt" && <ReceiptModal config={storeConfig} order={draftOrder} settings={settings} onClose={() => setModal(null)} />}
+      {modal === "split" && <SplitModal order={draftOrder} config={storeConfig} onClose={() => setModal(null)} />}
     </div>
   );
 }
 
-function Brand() {
+function Brand({ config }: { config: StoreConfig }) {
   return (
     <div className="flex items-center gap-3">
-      <div className="grid size-11 place-items-center rounded-xl bg-teal-400 text-zinc-950">
-        <Icon name="orders" className="size-6" />
+      <div className="grid size-11 place-items-center rounded-xl text-white" style={{ background: config.primaryColor }}>
+        <span className="text-sm font-black">{config.logoText}</span>
       </div>
       <div>
-        <p className="text-xl font-semibold tracking-tight">Order Flow</p>
-        <p className="text-xs text-zinc-400">Restaurant command center</p>
+        <p className="text-xl font-semibold tracking-tight">{config.businessName}</p>
+        <p className="text-xs text-zinc-400">{config.businessType} command center</p>
       </div>
     </div>
   );
@@ -446,29 +560,31 @@ function Brand() {
 function NavButton({
   active,
   item,
+  label,
   onClick,
 }: {
   active: boolean;
-  item: { key: PageKey; label: string; icon: IconName };
+  item: { key: PageKey; icon: IconName };
+  label: string;
   onClick: () => void;
 }) {
   return (
     <button className={cx("nav-button", active && "nav-button-active")} onClick={onClick}>
       <Icon name={item.icon} className="size-5" />
-      {item.label}
+      {label}
     </button>
   );
 }
 
-function Dashboard({ orders, tables }: { orders: Order[]; tables: TableRoom[] }) {
+function Dashboard({ orders, tables, config }: { orders: Order[]; tables: TableRoom[]; config: StoreConfig }) {
   const active = orders.filter((order) => order.status !== "paid" && order.status !== "cancelled");
   const sales = orders.reduce((sum, order) => sum + orderTotals(order).total, 0);
   return (
     <div className="space-y-5">
       <div className="grid gap-4 md:grid-cols-4">
-        <Metric label="Open orders" value={String(active.length)} helper="Across floor, bar, rooms" />
+        <Metric label="Open orders" value={String(active.length)} helper={`Across ${config.entityPlural.toLowerCase()} and service zones`} />
         <Metric label="Today sales" value={money(sales)} helper="Demo local data" />
-        <Metric label="Needs help" value={String(tables.filter((table) => table.status === "needs-help").length)} helper="Tables and rooms" />
+        <Metric label="Needs help" value={String(tables.filter((table) => table.status === "needs-help").length)} helper={config.entityPlural} />
         <Metric label="Avg ticket" value={money(sales / Math.max(orders.length, 1))} helper="Before backend sync" />
       </div>
       <div className="grid gap-5 xl:grid-cols-[1.4fr_0.8fr]">
@@ -490,7 +606,7 @@ function Dashboard({ orders, tables }: { orders: Order[]; tables: TableRoom[] })
             {tables.slice(0, 8).map((table) => (
               <div className="rounded-xl border border-slate-200 bg-slate-50 p-3 dark:border-white/10 dark:bg-white/5" key={table.id}>
                 <p className="font-semibold">{table.name}</p>
-                <p className="text-sm capitalize text-slate-500 dark:text-slate-400">{table.status.replace("-", " ")}</p>
+                <p className="text-sm capitalize text-slate-500 dark:text-slate-400">{config.tableStatusLabels[table.status]}</p>
               </div>
             ))}
           </div>
@@ -506,6 +622,7 @@ function TakeOrders(props: {
   selectedTableId: string;
   search: string;
   settings: Settings;
+  config: StoreConfig;
   tables: TableRoom[];
   categories: MenuCategory[];
   menuItems: MenuItem[];
@@ -524,7 +641,7 @@ function TakeOrders(props: {
   return (
     <div className="grid gap-5 xl:grid-cols-[minmax(0,1fr)_390px]">
       <div className="space-y-5">
-        <Panel title="Assign table, room, area">
+        <Panel title={`Assign ${props.config.entitySingular.toLowerCase()}, area, or tab`}>
           <div className="flex gap-2 overflow-x-auto pb-2">
             {props.tables.map((table) => (
               <button
@@ -533,13 +650,13 @@ function TakeOrders(props: {
                 onClick={() => props.selectTable(table.id)}
               >
                 <span className="font-semibold">{table.name}</span>
-                <span className="text-xs capitalize opacity-70">{table.status.replace("-", " ")}</span>
+                <span className="text-xs capitalize opacity-70">{props.config.tableStatusLabels[table.status]}</span>
               </button>
             ))}
           </div>
         </Panel>
 
-        <Panel title="Fast menu entry">
+        <Panel title={`Fast ${props.config.navigation.menu.toLowerCase()} entry`}>
           <div className="mb-4 flex flex-col gap-3 lg:flex-row">
             <div className="relative flex-1">
               <Icon name="search" className="pointer-events-none absolute left-3 top-1/2 size-4 -translate-y-1/2 text-slate-400" />
@@ -572,7 +689,7 @@ function TakeOrders(props: {
                     <span className="text-sm font-semibold">{money(item.price)}</span>
                   </div>
                   <div className="mt-4 flex items-center justify-between">
-                    <span className={cx("station-pill", `station-${item.station}`)}>{stationLabels[item.station]}</span>
+                    <span className={cx("station-pill", `station-${item.station}`)}>{props.config.stationLabels[item.station]}</span>
                     {item.favorite && <span className="text-xs font-semibold text-amber-600">Favorite</span>}
                   </div>
                 </button>
@@ -586,6 +703,7 @@ function TakeOrders(props: {
         <div className="sticky top-28">
           <OrderPanel
             order={props.draftOrder}
+            config={props.config}
             totals={totals}
             updateItem={props.updateItem}
             sendOrder={props.sendOrder}
@@ -599,6 +717,7 @@ function TakeOrders(props: {
       <div className="xl:hidden">
         <OrderPanel
           order={props.draftOrder}
+          config={props.config}
           totals={totals}
           updateItem={props.updateItem}
           sendOrder={props.sendOrder}
@@ -614,6 +733,7 @@ function TakeOrders(props: {
 
 function OrderPanel({
   order,
+  config,
   totals,
   updateItem,
   sendOrder,
@@ -623,6 +743,7 @@ function OrderPanel({
   openSplit,
 }: {
   order: Order;
+  config: StoreConfig;
   totals: ReturnType<typeof orderTotals>;
   updateItem: (id: string, patch: Partial<OrderItem>) => void;
   sendOrder: () => void;
@@ -646,7 +767,7 @@ function OrderPanel({
               <div className="flex items-start justify-between gap-3">
                 <div>
                   <p className="font-semibold">{item.name}</p>
-                  <p className="text-xs text-slate-500 dark:text-slate-400">{stationLabels[item.station]} · {item.status}</p>
+                  <p className="text-xs text-slate-500 dark:text-slate-400">{config.stationLabels[item.station]} · {item.status}</p>
                 </div>
                 <p className="font-semibold">{money(itemTotal(item))}</p>
               </div>
@@ -700,10 +821,12 @@ function OrderPanel({
 
 function TicketBoard({
   station,
+  config,
   orders,
   changeItem,
 }: {
   station: FulfillmentStation;
+  config: StoreConfig;
   orders: Order[];
   changeItem: (itemId: string, status: OrderItem["status"]) => void;
 }) {
@@ -713,10 +836,10 @@ function TicketBoard({
   return (
     <div className="grid gap-4 xl:grid-cols-3">
       {tickets.length === 0 ? (
-        <EmptyState title={`No ${stationLabels[station].toLowerCase()} tickets`} body="New sent orders will appear here." />
+        <EmptyState title={`No ${config.stationLabels[station].toLowerCase()} tickets`} body="New sent orders will appear here." />
       ) : (
         tickets.map((order) => (
-          <Panel title={`${order.tableName} · #${order.number}`} key={order.id}>
+          <Panel title={`${order.tableName} · ${config.orderName} #${order.number}`} key={order.id}>
             <p className="mb-3 text-sm text-slate-500 dark:text-slate-400">Sent {compactTime(order.updatedAt)} · {order.serverName}</p>
             <div className="space-y-3">
               {order.items.map((item) => (
@@ -745,17 +868,19 @@ function TicketBoard({
 
 function ManagerView({
   orders,
+  config,
   changeOrderStatus,
   openReceipt,
 }: {
   orders: Order[];
+  config: StoreConfig;
   changeOrderStatus: (orderId: string, status: OrderStatus) => void;
   openReceipt: () => void;
 }) {
   return (
     <div className="space-y-4">
       {orders.map((order) => (
-        <Panel title={`${order.tableName} · #${order.number}`} key={order.id}>
+        <Panel title={`${order.tableName} · ${config.orderName} #${order.number}`} key={order.id}>
           <div className="grid gap-4 lg:grid-cols-[1fr_auto] lg:items-center">
             <div>
               <p className="text-sm text-slate-500 dark:text-slate-400">{order.areaName} · {order.serverName} · {shortDate(order.createdAt)}</p>
@@ -898,11 +1023,13 @@ function MenuEditor({
   menuItems,
   setCategories,
   setMenuItems,
+  stationLabels,
 }: {
   categories: MenuCategory[];
   menuItems: MenuItem[];
   setCategories: (categories: MenuCategory[]) => void;
   setMenuItems: (items: MenuItem[]) => void;
+  stationLabels: StoreConfig["stationLabels"];
 }) {
   const [tab, setTab] = useState<MenuEditorTab>("manual");
   const [newCategoryName, setNewCategoryName] = useState("");
@@ -1013,7 +1140,7 @@ function MenuEditor({
           </Panel>
 
           <Panel title={draft.id ? "Edit item" : "Add item"}>
-            <MenuItemDraftForm categories={categories} draft={draft} setDraft={setDraft} />
+            <MenuItemDraftForm categories={categories} draft={draft} setDraft={setDraft} stationLabels={stationLabels} />
             <button className="btn primary mt-4 w-full" disabled={!draft.name.trim()} onClick={saveDraftItem}>
               {draft.id ? "Save item changes" : "Add item to menu"}
             </button>
@@ -1135,10 +1262,12 @@ function MenuItemDraftForm({
   categories,
   draft,
   setDraft,
+  stationLabels,
 }: {
   categories: MenuCategory[];
   draft: DraftMenuItem;
   setDraft: (draft: DraftMenuItem) => void;
+  stationLabels: StoreConfig["stationLabels"];
 }) {
   return (
     <div className="space-y-4">
@@ -1190,9 +1319,9 @@ function MenuItemDraftForm({
   );
 }
 
-function AreasView({ tables, setTables }: { tables: TableRoom[]; setTables: (tables: TableRoom[]) => void }) {
+function AreasView({ config, tables, setTables }: { config: StoreConfig; tables: TableRoom[]; setTables: (tables: TableRoom[]) => void }) {
   return (
-    <Panel title="Areas, tables, rooms">
+    <Panel title={`Floor layout, ${config.entityPlural.toLowerCase()}, and statuses`}>
       <div className="grid gap-3 md:grid-cols-2 xl:grid-cols-3">
         {tables.map((table) => (
           <div className="rounded-xl border border-slate-200 bg-white p-4 dark:border-white/10 dark:bg-white/5" key={table.id}>
@@ -1205,8 +1334,8 @@ function AreasView({ tables, setTables }: { tables: TableRoom[]; setTables: (tab
                 setTables(tables.map((item) => (item.id === table.id ? { ...item, status: event.target.value as TableRoom["status"] } : item)))
               }
             >
-              {["open", "seated", "ordering", "served", "needs-help", "cleaning"].map((status) => (
-                <option key={status} value={status}>{status}</option>
+              {(["open", "seated", "ordering", "served", "needs-help", "cleaning"] as TableRoom["status"][]).map((status) => (
+                <option key={status} value={status}>{config.tableStatusLabels[status]}</option>
               ))}
             </select>
           </div>
@@ -1216,9 +1345,9 @@ function AreasView({ tables, setTables }: { tables: TableRoom[]; setTables: (tab
   );
 }
 
-function StaffView({ staff, setStaff }: { staff: Staff[]; setStaff: (staff: Staff[]) => void }) {
+function StaffView({ staff, config, setStaff }: { staff: Staff[]; config: StoreConfig; setStaff: (staff: Staff[]) => void }) {
   return (
-    <Panel title="Staff and roles">
+    <Panel title={`Staff roles & permissions (${config.staffRoles.length} roles)`}>
       <div className="grid gap-3 lg:grid-cols-2">
         {staff.map((person) => (
           <div className="row-card" key={person.id}>
@@ -1233,7 +1362,7 @@ function StaffView({ staff, setStaff }: { staff: Staff[]; setStaff: (staff: Staf
                 setStaff(staff.map((item) => (item.id === person.id ? { ...item, status: event.target.value as Staff["status"] } : item)))
               }
             >
-              {["Clocked in", "Break", "Off"].map((status) => (
+              {(["Clocked in", "Break", "Off"] as Staff["status"][]).map((status) => (
                 <option key={status} value={status}>{status}</option>
               ))}
             </select>
@@ -1244,9 +1373,9 @@ function StaffView({ staff, setStaff }: { staff: Staff[]; setStaff: (staff: Staf
   );
 }
 
-function HistoryView({ orders }: { orders: Order[] }) {
+function HistoryView({ orders, config }: { orders: Order[]; config: StoreConfig }) {
   return (
-    <Panel title="Order history">
+    <Panel title={`${config.orderName} history`}>
       <div className="overflow-x-auto">
         <table className="min-w-full text-left text-sm">
           <thead className="text-xs uppercase tracking-[0.14em] text-slate-500">
@@ -1277,26 +1406,202 @@ function HistoryView({ orders }: { orders: Order[] }) {
   );
 }
 
-function SettingsView({ settings, setSettings }: { settings: Settings; setSettings: (settings: Settings) => void }) {
+function ReservationsView({
+  config,
+  reservations,
+  setReservations,
+  tables,
+}: {
+  config: StoreConfig;
+  reservations: Reservation[];
+  setReservations: (reservations: Reservation[]) => void;
+  tables: TableRoom[];
+}) {
+  function addReservation() {
+    setReservations([makeReservation(tables[0]), ...reservations]);
+  }
+
+  return (
+    <div className="space-y-5">
+      <Panel title={config.navigation.reservations}>
+        <button className="btn primary mb-4" onClick={addReservation}>Add reservation</button>
+        <div className="grid gap-3 lg:grid-cols-2">
+          {reservations.map((reservation) => (
+            <div className="rounded-xl border border-slate-200 p-4 dark:border-white/10" key={reservation.id}>
+              <input className="field" value={reservation.guestName} onChange={(event) => setReservations(reservations.map((item) => item.id === reservation.id ? { ...item, guestName: event.target.value } : item))} />
+              <div className="mt-3 grid gap-3 sm:grid-cols-2">
+                <select className="field" value={reservation.entityId} onChange={(event) => {
+                  const table = tables.find((item) => item.id === event.target.value) ?? tables[0];
+                  setReservations(reservations.map((item) => item.id === reservation.id ? { ...item, entityId: table.id, entityName: table.name } : item));
+                }}>
+                  {tables.map((table) => <option key={table.id} value={table.id}>{table.name}</option>)}
+                </select>
+                <input className="field" type="datetime-local" value={reservation.startsAt} onChange={(event) => setReservations(reservations.map((item) => item.id === reservation.id ? { ...item, startsAt: event.target.value } : item))} />
+              </div>
+              <div className="mt-3 flex gap-2">
+                {(["Booked", "Seated", "Cancelled"] as Reservation["status"][]).map((status) => (
+                  <button className={cx("btn compact", reservation.status === status ? "primary" : "secondary")} key={status} onClick={() => setReservations(reservations.map((item) => item.id === reservation.id ? { ...item, status } : item))}>{status}</button>
+                ))}
+                <button className="btn compact danger ml-auto" onClick={() => setReservations(reservations.filter((item) => item.id !== reservation.id))}>Delete</button>
+              </div>
+            </div>
+          ))}
+        </div>
+      </Panel>
+    </div>
+  );
+}
+
+function BillingView({ orders, settings, setSettings }: { orders: Order[]; settings: Settings; setSettings: (settings: Settings) => void }) {
+  const openOrders = orders.filter((order) => order.status !== "paid" && order.status !== "cancelled");
   return (
     <div className="grid gap-5 xl:grid-cols-2">
-      <Panel title="Charges and tax">
+      <Panel title="Billing controls">
         <SettingNumber label="Tax rate" value={settings.taxRate} onChange={(taxRate) => setSettings({ ...settings, taxRate })} />
-        <SettingNumber label="Service charge" value={settings.serviceChargePercent} onChange={(serviceChargePercent) => setSettings({ ...settings, serviceChargePercent })} />
-        <SettingNumber label="Default tip" value={settings.defaultTipPercent} onChange={(defaultTipPercent) => setSettings({ ...settings, defaultTipPercent })} />
+        <SettingNumber label="Service fee" value={settings.serviceChargePercent} onChange={(serviceChargePercent) => setSettings({ ...settings, serviceChargePercent })} />
+        <SettingNumber label="Default gratuity" value={settings.defaultTipPercent} onChange={(defaultTipPercent) => setSettings({ ...settings, defaultTipPercent })} />
       </Panel>
-      <Panel title="Operations">
-        <label className="flex items-center justify-between gap-3 rounded-xl border border-slate-200 p-3 dark:border-white/10">
-          <span>
-            <span className="block font-semibold">Auto-send bar items</span>
-            <span className="text-sm text-slate-500 dark:text-slate-400">Routes drinks to Bar View after send.</span>
-          </span>
-          <input type="checkbox" checked={settings.autoSendBarItems} onChange={(event) => setSettings({ ...settings, autoSendBarItems: event.target.checked })} />
-        </label>
-        <label className="mt-3 block">
-          <span className="text-sm font-semibold">Receipt footer</span>
-          <textarea className="field mt-2 min-h-24" value={settings.receiptFooter} onChange={(event) => setSettings({ ...settings, receiptFooter: event.target.value })} />
-        </label>
+      <Panel title="Open bills">
+        <div className="space-y-3">
+          {openOrders.map((order) => <TotalRow key={order.id} label={`${order.tableName} #${order.number}`} value={money(orderTotals(order).total)} />)}
+        </div>
+      </Panel>
+    </div>
+  );
+}
+
+function SettingsView({
+  applyBusinessType,
+  categories,
+  config,
+  menuItems,
+  settings,
+  staff,
+  tables,
+  setCategories,
+  setConfig,
+  setMenuItems,
+  setSettings,
+  setStaff,
+  setTables,
+}: {
+  applyBusinessType: (type: BusinessType) => void;
+  categories: MenuCategory[];
+  config: StoreConfig;
+  menuItems: MenuItem[];
+  settings: Settings;
+  staff: Staff[];
+  tables: TableRoom[];
+  setCategories: (categories: MenuCategory[]) => void;
+  setConfig: (patch: Partial<StoreConfig>) => void;
+  setMenuItems: (items: MenuItem[]) => void;
+  setSettings: (settings: Settings) => void;
+  setStaff: (staff: Staff[]) => void;
+  setTables: (tables: TableRoom[]) => void;
+}) {
+  const navEntries = Object.entries(config.navigation) as Array<[PageKey, string]>;
+
+  function updateNavigation(key: PageKey, value: string) {
+    setConfig({ navigation: { ...config.navigation, [key]: value } });
+  }
+
+  function addEntity() {
+    const nextNumber = tables.length + 1;
+    setTables([...tables, { id: makeId("entity"), areaId: seedAreas[0]?.id ?? "area-main", name: `${config.entitySingular} ${nextNumber}`, seats: 2, status: "open" }]);
+  }
+
+  function duplicateEntity(table: TableRoom) {
+    setTables([...tables, { ...table, id: makeId("entity"), name: `${table.name} Copy` }]);
+  }
+
+  function addSpecial() {
+    setConfig({ specials: [{ id: makeId("special"), name: "New special", price: 0, description: "", active: true }, ...config.specials] });
+  }
+
+  return (
+    <div className="space-y-5">
+      <Panel title="Business Type setup">
+        <div className="grid gap-3 md:grid-cols-3">
+          {businessTypes.map((type) => <button className={cx("btn", config.businessType === type ? "primary" : "secondary")} key={type} onClick={() => applyBusinessType(type)}>{type}</button>)}
+        </div>
+      </Panel>
+
+      <div className="grid gap-5 xl:grid-cols-2">
+        <Panel title="Store Info & Branding">
+          <label className="block text-sm font-semibold">Business name<input className="field mt-2" value={config.businessName} onChange={(event) => setConfig({ businessName: event.target.value, receiptHeader: event.target.value })} /></label>
+          <label className="mt-3 block text-sm font-semibold">Logo text<input className="field mt-2" value={config.logoText} onChange={(event) => setConfig({ logoText: event.target.value.slice(0, 3).toUpperCase() })} /></label>
+          <div className="mt-3 grid gap-3 sm:grid-cols-2">
+            <label className="text-sm font-semibold">Primary color<input className="field mt-2 h-12" type="color" value={config.primaryColor} onChange={(event) => setConfig({ primaryColor: event.target.value })} /></label>
+            <label className="text-sm font-semibold">Accent color<input className="field mt-2 h-12" type="color" value={config.accentColor} onChange={(event) => setConfig({ accentColor: event.target.value })} /></label>
+          </div>
+          <label className="mt-3 block text-sm font-semibold">Theme<input type="checkbox" className="ml-3" checked={settings.darkMode} onChange={(event) => setSettings({ ...settings, darkMode: event.target.checked })} /> Dark mode</label>
+        </Panel>
+
+        <Panel title="Labels & Navigation">
+          <div className="grid gap-3 sm:grid-cols-2">
+            <label className="text-sm font-semibold">Single location label<input className="field mt-2" value={config.entitySingular} onChange={(event) => setConfig({ entitySingular: event.target.value })} /></label>
+            <label className="text-sm font-semibold">Plural location label<input className="field mt-2" value={config.entityPlural} onChange={(event) => setConfig({ entityPlural: event.target.value, navigation: { ...config.navigation, areas: event.target.value } })} /></label>
+          </div>
+          <div className="mt-3 flex flex-wrap gap-2">
+            {entityLabelOptions.map((label) => <button className="btn compact secondary" key={label} onClick={() => setConfig({ entitySingular: label.slice(0, -1), entityPlural: label, navigation: { ...config.navigation, areas: label } })}>{label}</button>)}
+          </div>
+          <div className="mt-4 grid gap-2 sm:grid-cols-2">
+            {navEntries.map(([key, value]) => <label className="text-xs font-semibold uppercase tracking-wide text-slate-500" key={key}>{key}<input className="field mt-1" value={value} onChange={(event) => updateNavigation(key, event.target.value)} /></label>)}
+          </div>
+        </Panel>
+      </div>
+
+      <Panel title="Floor Layout, Rooms/Tables, Status Labels & Capacity">
+        <button className="btn primary mb-4" onClick={addEntity}>Add {config.entitySingular}</button>
+        <div className="grid gap-3 lg:grid-cols-2">
+          {tables.map((table) => <div className="rounded-xl border border-slate-200 p-4 dark:border-white/10" key={table.id}>
+            <div className="grid gap-3 sm:grid-cols-[1fr_100px]">
+              <input className="field" value={table.name} onChange={(event) => setTables(tables.map((item) => item.id === table.id ? { ...item, name: event.target.value } : item))} />
+              <input className="field" type="number" value={table.seats} onChange={(event) => setTables(tables.map((item) => item.id === table.id ? { ...item, seats: Number(event.target.value) } : item))} />
+            </div>
+            <div className="mt-3 flex flex-wrap gap-2">
+              <button className="btn compact secondary" onClick={() => duplicateEntity(table)}>Duplicate</button>
+              <button className="btn compact secondary" onClick={() => setTables(tables.map((item) => item.id === table.id ? { ...item, status: item.status === "open" ? "cleaning" : "open" } : item))}>Lock/Unlock</button>
+              <button className="btn compact danger" onClick={() => setTables(tables.filter((item) => item.id !== table.id))}>Delete</button>
+            </div>
+          </div>)}
+        </div>
+      </Panel>
+
+      <div className="grid gap-5 xl:grid-cols-2">
+        <Panel title="Taxes, Fees, Gratuity, Discounts & Receipts">
+          <SettingNumber label="Tax" value={settings.taxRate} onChange={(taxRate) => setSettings({ ...settings, taxRate })} />
+          <SettingNumber label="Service fee" value={settings.serviceChargePercent} onChange={(serviceChargePercent) => setSettings({ ...settings, serviceChargePercent })} />
+          <SettingNumber label="Gratuity" value={settings.defaultTipPercent} onChange={(defaultTipPercent) => setSettings({ ...settings, defaultTipPercent })} />
+          <label className="mt-3 block text-sm font-semibold">Receipt footer<textarea className="field mt-2 min-h-20" value={config.receiptFooter} onChange={(event) => setConfig({ receiptFooter: event.target.value })} /></label>
+        </Panel>
+        <Panel title="Kitchen/Bar Routing, Orders & Tickets">
+          {Object.entries(config.stationLabels).map(([key, value]) => <label className="mb-3 block text-sm font-semibold" key={key}>{key}<input className="field mt-1" value={value} onChange={(event) => setConfig({ stationLabels: { ...config.stationLabels, [key]: event.target.value } })} /></label>)}
+          <label className="flex items-center gap-3"><input type="checkbox" checked={settings.autoSendBarItems} onChange={(event) => setSettings({ ...settings, autoSendBarItems: event.target.checked })} /> Auto-send bar items</label>
+        </Panel>
+      </div>
+
+      <Panel title="Specials, Packages, Staff Roles & Permissions">
+        <button className="btn primary mb-3" onClick={addSpecial}>Add special/package</button>
+        <div className="grid gap-3 lg:grid-cols-2">
+          {config.specials.map((special) => <div className="rounded-xl border border-slate-200 p-4 dark:border-white/10" key={special.id}>
+            <input className="field" value={special.name} onChange={(event) => setConfig({ specials: config.specials.map((item) => item.id === special.id ? { ...item, name: event.target.value } : item) })} />
+            <input className="field mt-2" type="number" value={special.price} onChange={(event) => setConfig({ specials: config.specials.map((item) => item.id === special.id ? { ...item, price: Number(event.target.value) } : item) })} />
+            <div className="mt-3 flex gap-2"><button className="btn compact secondary" onClick={() => setConfig({ specials: config.specials.map((item) => item.id === special.id ? { ...item, active: !item.active } : item) })}>{special.active ? "Hide" : "Show"}</button><button className="btn compact danger" onClick={() => setConfig({ specials: config.specials.filter((item) => item.id !== special.id) })}>Delete</button></div>
+          </div>)}
+        </div>
+        <div className="mt-5 grid gap-3 md:grid-cols-2">
+          {staff.map((person) => <div className="row-card" key={person.id}><span>{person.name}</span><select className="field max-w-40" value={person.role} onChange={(event) => setStaff(staff.map((item) => item.id === person.id ? { ...item, role: event.target.value as Staff["role"] } : item))}>{config.staffRoles.map((role) => <option key={role}>{role}</option>)}</select></div>)}
+        </div>
+      </Panel>
+
+      <Panel title="Menu Categories & Items shortcut">
+        <div className="grid gap-3 md:grid-cols-2">
+          <Metric label="Categories" value={String(categories.length)} helper="Use Menu screen to add/edit/delete" />
+          <Metric label="Items" value={String(menuItems.length)} helper="Descriptions, prices, variants, modifiers, add-ons, allergies" />
+        </div>
+        <button className="btn secondary mt-3" onClick={() => setCategories([...categories, { id: makeId("cat"), name: "New Category", station: "kitchen", color: "slate" }])}>Add category</button>
+        <button className="btn secondary mt-3 ml-2" onClick={() => setMenuItems([...menuItems])}>Save menu settings</button>
       </Panel>
     </div>
   );
@@ -1347,12 +1652,12 @@ function VoiceModal({
   );
 }
 
-function ReceiptModal({ order, settings, onClose }: { order: Order; settings: Settings; onClose: () => void }) {
+function ReceiptModal({ config, order, settings, onClose }: { config: StoreConfig; order: Order; settings: Settings; onClose: () => void }) {
   const totals = orderTotals(order);
   return (
     <ModalShell title="Receipt preview" onClose={onClose}>
       <div className="receipt rounded-xl bg-white p-5 font-mono text-sm text-slate-950">
-        <h2 className="text-center text-lg font-bold">Order Flow</h2>
+        <h2 className="text-center text-lg font-bold">{config.receiptHeader}</h2>
         <p className="text-center">{order.tableName} · #{order.number}</p>
         <div className="my-4 border-t border-dashed border-slate-400" />
         {order.items.filter((item) => item.status !== "voided").map((item) => (
@@ -1366,7 +1671,7 @@ function ReceiptModal({ order, settings, onClose }: { order: Order; settings: Se
         <TotalRow label="Service" value={money(totals.serviceCharge)} />
         <TotalRow label="Tip" value={money(totals.tip)} />
         <TotalRow label="Total" value={money(totals.total)} strong />
-        <p className="mt-5 text-center">{settings.receiptFooter}</p>
+        <p className="mt-5 text-center">{config.receiptFooter || settings.receiptFooter}</p>
       </div>
       <button className="btn primary mt-4 w-full print:hidden" onClick={() => window.print()}>
         <Icon name="print" className="size-4" />
@@ -1376,10 +1681,10 @@ function ReceiptModal({ order, settings, onClose }: { order: Order; settings: Se
   );
 }
 
-function SplitModal({ order, onClose }: { order: Order; onClose: () => void }) {
+function SplitModal({ order, config, onClose }: { order: Order; config: StoreConfig; onClose: () => void }) {
   const totals = orderTotals(order);
   return (
-    <ModalShell title="Split order" onClose={onClose}>
+    <ModalShell title={`Split ${config.orderName.toLowerCase()}`} onClose={onClose}>
       <div className="grid gap-3 sm:grid-cols-3">
         {[2, 3, 4].map((count) => (
           <div className="rounded-xl border border-slate-200 p-4 dark:border-white/10" key={count}>

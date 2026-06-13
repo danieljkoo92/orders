@@ -7,8 +7,21 @@ export type PageKey =
   | "menu"
   | "areas"
   | "staff"
+  | "reservations"
+  | "billing"
   | "history"
   | "settings";
+
+export type BusinessType =
+  | "Restaurant"
+  | "Cafe"
+  | "Bar"
+  | "Karaoke"
+  | "Lounge"
+  | "Private Rooms"
+  | "Table Service"
+  | "Counter Service"
+  | "Custom";
 
 export type OrderStatus =
   | "draft"
@@ -61,7 +74,7 @@ export type MenuItem = {
 export type Area = {
   id: string;
   name: string;
-  type: "Dining" | "Bar" | "Patio" | "Karaoke" | "Truck" | "Lounge";
+  type: "Dining" | "Bar" | "Patio" | "Rooms" | "Counter" | "Service" | "Lounge" | "Custom";
 };
 
 export type TableRoom = {
@@ -134,6 +147,47 @@ export type Location = {
   name: string;
   address: string;
   timezone: string;
+};
+
+export type NavLabels = Record<PageKey, string>;
+
+export type StoreConfig = {
+  version: number;
+  businessType: BusinessType;
+  businessName: string;
+  logoText: string;
+  brandTone: string;
+  primaryColor: string;
+  accentColor: string;
+  entitySingular: string;
+  entityPlural: string;
+  orderName: string;
+  navigation: NavLabels;
+  stationLabels: Record<FulfillmentStation, string>;
+  tableStatusLabels: Record<TableStatus, string>;
+  orderStatusLabels: Record<OrderStatus, string>;
+  receiptHeader: string;
+  receiptFooter: string;
+  reservationsEnabled: boolean;
+  packagesEnabled: boolean;
+  toGoEnabled: boolean;
+  tabOrdersEnabled: boolean;
+  allowedOrderModes: string[];
+  floorSections: string[];
+  staffRoles: StaffRole[];
+  permissions: Record<StaffRole, string[]>;
+  specials: Array<{ id: string; name: string; price: number; description: string; active: boolean }>;
+};
+
+export type Reservation = {
+  id: string;
+  guestName: string;
+  entityId: string;
+  entityName: string;
+  partySize: number;
+  startsAt: string;
+  status: "Booked" | "Seated" | "Cancelled";
+  notes?: string;
 };
 
 export type Settings = {
